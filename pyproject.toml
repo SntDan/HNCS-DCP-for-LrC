@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hncs-dcp-for-lrc"
+version = "0.2.0"
+description = "Clean-room universal Adobe Lightroom Classic / Camera Raw DCP profile compiler for Hasselblad X2D 100C HNCS color science."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "LicenseRef-PerryLink-GPLNC-1.0"}
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.urls]
+Homepage = "https://github.com/SntDan/HNCS-DCP-for-LrC"
+Repository = "https://github.com/SntDan/HNCS-DCP-for-LrC"
+
+[project.scripts]
+build-hncs-dcp = "hncs_dcp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hncs_dcp*"]

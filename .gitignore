@@ -1,0 +1,30 @@
+# Reverse-engineered vendor binary LUT data (downloaded at runtime)
+assets/*.bin
+assets/
+
+# Compiled / third-party Adobe DCP camera profiles
+dist/
+*.dcp
+*.zip
+
+# Sample RAW / test exports
+samples/
+exports/
+*.CR3
+*.CR2
+*.3FR
+*.FFF
+*.DNG
+*.ORF
+*.NEF
+*.ARW
+*.RAF
+
+# Python environments & caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
