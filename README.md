@@ -1,6 +1,6 @@
 # HNCS-DCP-for-LrC
 
-将哈苏自然色彩科学（HNCS，X2D 100C / Phocus 4.1.1）编译为适配 Adobe Lightroom Classic / Camera Raw 的原生 `.dcp` 配置文件，支持任意已被 ACR/DNG 收录的相机（佳能、索尼、尼康、富士等）。工具直接使用逆向还原的 Phocus 色彩管线——包括多色温矩阵、二维 YCbCr 色表、暗部去饱和、16-bit 胶片曲线与高光滚降算法，不依赖拍色卡拟合，也不是手动 HSL 预设。
+将哈苏自然色彩科学（HNCS，X2D 100C / Phocus 4.1.1）编译为适配 Adobe Lightroom Classic / Camera Raw 的原生 `.dcp` 配置文件，支持任意已被 ACR/DNG 收录的相机（佳能、索尼、尼康、富士等）。工具直接使用逆向还原的 Phocus 色彩管线——包括多色温矩阵、二维 YCbCr 色表、暗部去饱和、16-bit 胶片曲线与高光滚降算法，不依赖拍色卡拟合。
 
 实现上，程序读取本机已安装的 `Adobe Standard` 配置文件，通过双 DCP 矩阵对消将源相机传感器信号映射到虚拟 X2D 100C 空间，再编译为标准 DNG 1.4 双光源 `.dcp`。导入 Lightroom Classic 后，色温/色调滑块可随现场光源正常插值，曝光、高光、阴影等基础调整也完全保留原生行为，不会因为正 `BaselineExposureOffset` 导致白场变灰。
 
@@ -99,7 +99,7 @@ DNG 规范中只有 `ColorMatrix1/2`、`ForwardMatrix1/2` 和 `ProfileHueSatMapD
 
 # HNCS-DCP-for-LrC
 
-Compiles Hasselblad Natural Colour Solution (HNCS, X2D 100C / Phocus 4.1.1) into native `.dcp` camera profiles for Adobe Lightroom Classic and Camera Raw, supporting any ACR/DNG-supported camera (Canon, Sony, Nikon, Fujifilm, etc.). It ports the reverse-engineered Phocus color pipeline—multi-CCT matrices, 2D YCbCr color maps, shadow desaturation, 16-bit film curves, and highlight roll-off—rather than relying on ColorChecker fitting or manual HSL presets.
+Compiles Hasselblad Natural Colour Solution (HNCS, X2D 100C / Phocus 4.1.1) into native `.dcp` camera profiles for Adobe Lightroom Classic and Camera Raw, supporting any ACR/DNG-supported camera (Canon, Sony, Nikon, Fujifilm, etc.). It ports the reverse-engineered Phocus color pipeline—multi-CCT matrices, 2D YCbCr color maps, shadow desaturation, 16-bit film curves, and highlight roll-off—rather than relying on ColorChecker fitting.
 
 Under the hood, it reads locally installed `Adobe Standard` profiles and uses same-calibrator dual-DCP cancellation to project the source camera into virtual X2D 100C sensor space, then emits a standard DNG 1.4 dual-illuminant `.dcp`. In Lightroom Classic, White Balance (Temp/Tint) interpolates normally with scene lighting, and Exposure, Highlights, and Shadows retain native behavior without positive `BaselineExposureOffset` dimming whites.
 
