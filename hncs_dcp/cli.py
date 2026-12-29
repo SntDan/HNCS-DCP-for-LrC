@@ -31,7 +31,7 @@ def _safe_filename(text: str) -> str:
 def _parse_targets(looks_arg: str, tone_arg: str) -> list[tuple[str, str]]:
     """Expand --looks and --tone into concrete (look, tone) compilation pairs."""
     if looks_arg == "default":
-        return [("standard", "phocus-sdr"), ("standard", "soft-hdr")]
+        looks_arg = "standard"
     if looks_arg == "all":
         selected_looks = list(LOOKS)
     else:
@@ -93,21 +93,21 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default="default",
         help=(
-            'Preset looks to generate: "default" (Standard + Soft Highlight), '
+            'Preset looks to generate: "default" (Standard), '
             '"all", or comma-separated from: ' + ", ".join(LOOKS)
         ),
     )
     parser.add_argument(
         "--tone",
         choices=("phocus-sdr", "soft-hdr", "both"),
-        default="both",
-        help="Tone mode when --looks specifies explicit look names (default: both).",
+        default="phocus-sdr",
+        help="Tone mode (default: phocus-sdr). Select both to also build Soft Highlight.",
     )
     parser.add_argument(
         "--illuminants",
         choices=("stda-d65", "stda-d75"),
         default="stda-d65",
-        help="Dual-illuminant anchors (default: stda-d65).",
+        help="Keep source illuminants for all WB settings (default), or use legacy D75.",
     )
     parser.add_argument(
         "--auto-black",

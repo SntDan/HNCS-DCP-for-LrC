@@ -295,7 +295,10 @@ def parse_dcp(path: Path | str) -> ParsedDcp:
         raise ValueError(f"{path}: missing ColorMatrix1")
 
     def _mat(tag: int) -> np.ndarray:
-        return np.asarray(d[tag], dtype=np.float64).reshape(3, 3)
+        values = np.asarray(d[tag], dtype=np.float64)
+        if values.size != 9:
+            raise ValueError(f"{path}: expected a three-channel matrix for tag {tag}, got {values.size} entries")
+        return values.reshape(3, 3)
 
     cm1 = _mat(TAG_COLOR_MATRIX_1)
     cm2 = _mat(TAG_COLOR_MATRIX_2) if TAG_COLOR_MATRIX_2 in d else cm1.copy()

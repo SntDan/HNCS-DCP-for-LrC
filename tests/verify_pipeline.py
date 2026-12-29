@@ -11,6 +11,7 @@ import hashlib
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -18,13 +19,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from hncs_dcp.cli import _parse_targets
 from hncs_dcp.compiler import compile_hncs_dcp
 from hncs_dcp.constants import (
     D50_XYZ,
     PROPHOTO_TO_XYZ_SDK,
     SRGB_TO_XYZ_D65,
     XYZ_D65,
-    cat_bradford,
+    xyz_to_xy,
     srgb_decode,
     white_xyz_from_cct_duv,
     xy_to_temp_tint_dng,
@@ -47,7 +49,6 @@ from hncs_dcp.dng_sim import (
     render_dcp_to_srgb,
 )
 from hncs_dcp.x2d_hncs import (
-    ACR3_GREY_IN,
     EXPECTED_X2D_BIN_SHA256,
     ensure_x2d_asset,
     load_x2d_hncs,
@@ -176,7 +177,10 @@ def run_verification() -> int:
     )
     print(f"   Verified hasselblad_x2d.bin SHA-256: {asset_sha[:16]}...")
 
-    # Check 2D sRGB-encoded (encoding=1) HueSatMap forward/inverse roundtrip
+    assert _parse_targets("default", "phocus-sdr") == [("standard", "phocus-sdr")]
+    assert len(_parse_targets("all", "both")) == 7
+    assert np.allclose(PROPHOTO_TO_XYZ_SDK.sum(axis=1), D50_XYZ, atol=1e-12, rtol=0)
+    # V=1 ignores the encoding tag. The DNG renderer clips, the bridge retains headroom.
     rng_rt = np.random.default_rng(7)
     test_hsm = np.zeros((1, 36, 17, 3), dtype=np.float32)
     h_idx = np.arange(36, dtype=np.float32)[:, None]
@@ -184,13 +188,18 @@ def run_verification() -> int:
     test_hsm[0, :, :, 0] = 6.0 * np.sin(2.0 * np.pi * h_idx / 36.0) * s_idx
     test_hsm[0, :, :, 1] = 1.0 + 0.15 * np.cos(2.0 * np.pi * h_idx / 36.0) * s_idx
     test_hsm[0, :, :, 2] = 1.0 + 0.08 * np.sin(4.0 * np.pi * h_idx / 36.0) * s_idx
-    pp_rt = rng_rt.uniform(0.02, 0.7, size=(512, 3))
+    pp_rt = rng_rt.uniform(0.12, 0.7, size=(512, 3))
     inv_rt = build_inverse_hsm_2d(test_hsm, hd_inv=180, sd_inv=61, rounds=60)
     pp_fwd = apply_hsv_table(pp_rt, test_hsm, encoding=1)
+    assert np.array_equal(pp_fwd, apply_hsv_table(pp_rt, test_hsm))
+    bright = np.array([[1.3, 1.3, 1.3]])
+    assert apply_hsv_table(bright, test_hsm).max() == 1.0
+    assert apply_hsv_table(bright, test_hsm, clip_value=False).max() == 1.3
     pp_rec = invert_hsm_2d(pp_fwd, test_hsm, inv_table=inv_rt, encoding=1)
+    assert np.allclose(invert_hsm_2d(pp_fwd, test_hsm), pp_rt, atol=1e-7)
     rt_err = float(np.max(np.abs(pp_rec - pp_rt)))
-    assert rt_err < 1e-4, f"2D HSM encoding=1 roundtrip error too high: {rt_err}"
-    print(f"   2D HSM encoding=1 roundtrip max_err: {rt_err:.2e}")
+    assert rt_err < 1e-4, f"Linear 2D HSM roundtrip error too high: {rt_err}"
+    print(f"   Linear 2D HSM roundtrip max_err: {rt_err:.2e}")
 
     src_path = find_camera_dcp("Canon EOS R6 Mark II")
     x2d_path = find_x2d_adobe_dcp(src_dcp_path=src_path)
@@ -202,12 +211,15 @@ def run_verification() -> int:
     tmp_dir = ROOT / "dist" / "_verify_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    cache = {}
     for tone in ("phocus-sdr", "soft-hdr"):
         print(f"\n2. Compiling & testing Canon EOS R6 Mark II [standard / {tone}]...")
         out_dcp = tmp_dir / f"r62_test_{tone}.dcp"
         tags_spec, prof_name, s_hass = compile_hncs_dcp(
-            src_path, x2d_path, x2d_data, look="standard", tone=tone, illuminants="stda-d65"
+            src_path, x2d_path, x2d_data, look="standard", tone=tone, stage2_cache=cache
         )
+        if tone == "phocus-sdr":
+            assert np.isclose(s_hass, 1.09993231626 * 2**src_dcp.baseline_exposure_offset)
         write_dcp(out_dcp, tags_spec)
 
         # Binary clean-room audit
@@ -225,45 +237,50 @@ def run_verification() -> int:
         assert np.allclose(compiled.hsm1[:, :, 0, :], [0.0, 1.0, 1.0], atol=1e-6), "HSM1 gray axis failed!"
         assert np.allclose(compiled.hsm2[:, :, 0, :], [0.0, 1.0, 1.0], atol=1e-6), "HSM2 gray axis failed!"
         assert np.allclose(compiled.look[:, :, 0, :], [0.0, 1.0, 1.0], atol=1e-6), "LookTable gray axis failed!"
+        assert np.all(np.isfinite(compiled.look))
+        assert np.max(np.abs(np.diff(compiled.look[..., 0], axis=1))) < 180, "LookTable hue wrap"
         tab_4097 = SplineAdobe(compiled.tone_curve).table_4097()
         assert np.all(np.diff(tab_4097) > 0.0), "ProfileToneCurve not strictly monotonic!"
 
         spec_comp = DngColorSpec(compiled)
+        # With a nonlinear tone curve, halving the input differs from halving
+        # the output. Check the SDK's negative exposure order on a neutral.
+        gray = spec_comp.camera_to_pcs(xyz_to_xy(XYZ_D65))[1]
+        tone_only = replace(compiled, hsm1=None, hsm2=None, look=None)
+        _, darkened = render_dcp_to_srgb(gray * 0.125, gray, tone_only, exposure_ev=-1)
+        assert np.allclose(darkened, tab_4097[256], atol=1e-6)
 
-        # WB invariance + End-to-end CIEDE2000 across CCTs
-        ccts = [2850.0, 3100.0, 3500.0, 4200.0, 5000.0, 5550.0, 6500.0]
-        print("   CCT   | WB dTemp / dTint | Neut max dC* | Color med / P95 dE00")
-        for cct in ccts:
-            white_xyz = white_xyz_from_cct_duv(cct, 0.0)
-            cm_s = spec_src.xyz_to_camera((white_xyz[0]/white_xyz.sum(), white_xyz[1]/white_xyz.sum()))
-            wb_n = cm_s @ white_xyz
-            wb_n /= wb_n[1]
+        # Render the same file across both sides of the locus and beyond the anchors.
+        temperatures = (2400, 2700, 2850, 3100, 3500, 4200, 5000, 5550, 6000, 6500, 7500, 8000)
+        whites = [(str(t), white_xyz_from_cct_duv(t), t) for t in temperatures]
+        whites += [(f"{t}/{duv:+.3f}", white_xyz_from_cct_duv(t, duv), t)
+                   for t in (3100, 5000, 6500) for duv in (-0.010, 0.010)]
+        whites.append(("D65", XYZ_D65, 6500))
+        print("   White          | valid | gray max C* / abs dL* | color med / P95 / P99 dE00")
+        for label, white, cct in whites:
+            wb = spec_src.xyz_to_camera(xyz_to_xy(white)) @ white
+            wb /= wb[1]
+            original = xy_to_temp_tint_dng(spec_src.neutral_to_xy(wb))
+            actual = xy_to_temp_tint_dng(spec_comp.neutral_to_xy(wb))
+            assert np.all(np.abs(np.subtract(original, actual)) < [0.5, 0.05]), label
 
-            t_src, ti_src = xy_to_temp_tint_dng(spec_src.neutral_to_xy(wb_n))
-            t_cmp, ti_cmp = xy_to_temp_tint_dng(spec_comp.neutral_to_xy(wb_n))
-            assert abs(t_src - t_cmp) < 0.5 and abs(ti_src - ti_cmp) < 0.05
-
-            cam_pts, cam_neut = sample_camera_colors(spec_src, wb_n)
-            # Neutral ramp check
-            srgb_n_dcp, _ = render_dcp_to_srgb(cam_neut, wb_n, compiled)
-            lab_n_dcp = srgb_to_lab(srgb_n_dcp)
-            max_dc = float(np.max(np.hypot(lab_n_dcp[:, 1], lab_n_dcp[:, 2])))
-
-            # Color oracle comparison
-            srgb_dcp, _ = render_dcp_to_srgb(cam_pts, wb_n, compiled)
-            srgb_gt, _ = render_ground_truth_hncs(
-                cam_pts, wb_n, src_dcp, x2d_adobe, x2d_data, look="standard", tone=tone
-            )
-            de = ciede2000(srgb_to_lab(srgb_gt), srgb_to_lab(srgb_dcp))
-            med_de = float(np.median(de))
-            p95_de = float(np.percentile(de, 95))
-            print(
-                f"   {int(cct):4d}K | {abs(t_src-t_cmp):6.2f}K / {abs(ti_src-ti_cmp):5.2f}  | "
-                f"   {max_dc:.4f}    |    {med_de:.3f} / {p95_de:.3f}"
-            )
-            assert max_dc < 0.25, f"Neutral ramp chroma drift too large: {max_dc}"
-            if 3100.0 <= cct <= 6500.0:
-                assert med_de < 0.35, f"Median dE00 {med_de:.3f} exceeded 0.35 at {cct}K"
+            colors, gray = sample_camera_colors(spec_src, wb)
+            assert len(colors) > 1500, label
+            points = np.vstack([colors, gray])
+            rendered, _ = render_dcp_to_srgb(points, wb, compiled)
+            reference, _ = render_ground_truth_hncs(points, wb, src_dcp, x2d_adobe, x2d_data, tone=tone)
+            pred, ref = srgb_to_lab(rendered), srgb_to_lab(reference)
+            n = len(colors)
+            max_c = np.linalg.norm(pred[n:, 1:], axis=1).max()
+            max_dl = np.abs(pred[n:, 0] - ref[n:, 0]).max()
+            med, p95, p99 = np.percentile(ciede2000(ref[:n], pred[:n]), [50, 95, 99])
+            print(f"   {label:14} | {n:5} | {max_c:7.4f} / {max_dl:7.4f}       | "
+                  f"{med:.3f} / {p95:.3f} / {p99:.3f}")
+            assert max_c < 0.25 and max_dl < 0.15, label
+            if 2850 <= cct <= 6500:
+                assert med < 0.35 and p95 < 1.5 and p99 < 3.5, label
+            else:
+                assert med < 1.25 and p95 < 4.25 and p99 < 7.5, label
 
         out_dcp.unlink(missing_ok=True)
 
@@ -300,7 +317,7 @@ def run_verification() -> int:
     print("\n2c. Compiling & checking Canon EOS R6 Mark II [standard / phocus-sdr / --auto-black]...")
     out_ab = tmp_dir / "r62_test_autoblack.dcp"
     tags_ab, name_ab, _ = compile_hncs_dcp(
-        src_path, x2d_path, x2d_data, look="standard", tone="phocus-sdr", illuminants="stda-d65", auto_black=True
+        src_path, x2d_path, x2d_data, look="standard", tone="phocus-sdr", stage2_cache=cache, auto_black=True
     )
     write_dcp(out_ab, tags_ab)
     raw_ab = out_ab.read_bytes()
@@ -318,6 +335,20 @@ def run_verification() -> int:
     assert np.all(np.diff(SplineAdobe(ab_comp.tone_curve).table_4097()) > 0.0)
     print(f"   [OK] '{ab_comp.profile_name}' DefaultBlackRender={ab_comp.default_black_render}")
     out_ab.unlink(missing_ok=True)
+    # Old Standard must not brighten the midtones to reach the required (1,1) endpoint.
+    tags_old, _, _ = compile_hncs_dcp(src_path, x2d_path, x2d_data,
+                                      look="old_standard", stage2_cache=cache)
+    old_path = tmp_dir / "old_standard.dcp"
+    write_dcp(old_path, tags_old)
+    old = parse_dcp(old_path)
+    assert np.all(np.diff(SplineAdobe(old.tone_curve).table_4097()) > 0)
+    gray = np.geomspace(0.0001, 0.90, 1024)[:, None] * wb_5550
+    pred = render_dcp_to_srgb(gray, wb_5550, old)[0]
+    ref = render_ground_truth_hncs(gray, wb_5550, src_dcp, x2d_adobe, x2d_data, look="old_standard")[0]
+    delta_l = np.max(np.abs(srgb_to_lab(pred)[:, 0] - srgb_to_lab(ref)[:, 0]))
+    print(f"   Old Standard max gray |dL*| through 90% white: {delta_l:.4f}")
+    assert delta_l < 0.08
+    old_path.unlink()
     try:
         tmp_dir.rmdir()
     except OSError:

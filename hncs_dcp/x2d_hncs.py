@@ -24,7 +24,6 @@ import numpy as np
 from .constants import (
     D50_XYZ,
     HASS_TO_P3,
-    ILLUM_TEMP_CIE,
     P3_LUMA,
     P3_TO_PP_NORM,
     PROPHOTO_TO_XYZ,
@@ -42,7 +41,6 @@ from .constants import (
 from .dcp_io import ParsedDcp
 from .dng_sim import (
     apply_hsv_table,
-    build_inverse_hsm_2d,
     invert_hsm_2d,
     normalize_color_matrix,
     normalize_forward_matrix,
@@ -519,6 +517,24 @@ def solve_phocus_cct_from_white(
     return gain_x2d, float(cct_phocus)
 
 
+# Empirical Standard SDR alignment to paired Phocus patch measurements.
+# Do not add the RAW file's BaselineExposure here: the host applies it.
+STANDARD_SDR_EV = -0.25
+
+
+def scene_gain(x2d: X2dHncsData, look: str, tone: str, src_baseline_ev: float) -> float:
+    """Scale the virtual X2D signal before dark desaturation and the film curve."""
+    if look == "old_standard":
+        k = x2d.k_old
+    elif look == "reproduction":
+        k = x2d.k_rep
+    else:
+        k = x2d.k_std
+        if tone == "phocus-sdr":
+            src_baseline_ev += STANDARD_SDR_EV
+    return 2.0**src_baseline_ev * GREY_SCENE * k / ACR3_GREY_IN
+
+
 def compute_soft_hdr_p3_peak(x2d: X2dHncsData, look: str, s_hass: float) -> float:
     """Compute neutral Display P3 luminance at u = 1.0 (white sensor clip) in HDR pipeline."""
     hass_peak = np.array([[s_hass, s_hass, s_hass]], dtype=np.float64)
@@ -650,11 +666,11 @@ def render_ground_truth_hncs(
     *,
     look: str = "standard",
     tone: str = "phocus-sdr",
-    src_baseline_ev: float = 0.0,
+    src_baseline_ev: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Full unfactorized HNCS reference pipeline (RealSensor -> Virtual X2D 100C -> HNCS -> sRGB).
 
-    Used as ground-truth oracle to verify compiled .dcp accuracy in CIEDE2000.
+    Measures factorization error against the model, not a real Phocus export.
     """
     cam = np.atleast_2d(np.asarray(cam_rgb, dtype=np.float64))
     # 1. Solve scene white from source Adobe Standard ColorMatrix
@@ -689,7 +705,8 @@ def render_ground_truth_hncs(
     )
     cm_src = cm1_s * (1.0 - w_src) + cm2_s * w_src
     n_src = cm_src @ white_xyz
-    n_src /= n_src[1]
+    # Match the DNG normalized camera white even when green is not the peak.
+    n_src /= np.max(n_src)
     fm_src = normalize_forward_matrix(src_dcp.fm1) * (
         1.0 - w_src
     ) + normalize_forward_matrix(src_dcp.fm2) * w_src
@@ -697,7 +714,7 @@ def render_ground_truth_hncs(
     pp = np.maximum(cam @ m_to_pp.T, 0.0)
     if src_dcp.hsm1 is not None:
         hsm_s = src_dcp.hsm1 * (1.0 - w_src) + src_dcp.hsm2 * w_src
-        pp = apply_hsv_table(pp, hsm_s, encoding=src_dcp.hsm_encoding)
+        pp = apply_hsv_table(pp, hsm_s, clip_value=False)
 
     # 3. ProPhoto D50 -> Virtual X2D 100C RAW (with inverse HSM)
     gain_x2d, cct_phocus = solve_phocus_cct_from_white(white_xyz, x2d_adobe, x2d)
@@ -711,8 +728,7 @@ def render_ground_truth_hncs(
     )
     if x2d_adobe.hsm1 is not None:
         hsm_d = x2d_adobe.hsm1 * (1.0 - w_dst) + x2d_adobe.hsm2 * w_dst
-        inv_d = build_inverse_hsm_2d(hsm_d, hd_inv=180, sd_inv=61, rounds=60)
-        pp = invert_hsm_2d(pp, hsm_d, inv_table=inv_d, encoding=x2d_adobe.hsm_encoding)
+        pp = invert_hsm_2d(pp, hsm_d)
     fm_dst = normalize_forward_matrix(x2d_adobe.fm1) * (
         1.0 - w_dst
     ) + normalize_forward_matrix(x2d_adobe.fm2) * w_dst
@@ -721,13 +737,9 @@ def render_ground_truth_hncs(
     x2d_raw = np.maximum(pp @ m_from_pp.T, 0.0)
 
     # 4. Virtual X2D 100C RAW -> Phocus 4.1.1 2D ColorMap (shadow desaturation on all looks)
-    k_eng = (
-        x2d.k_old
-        if look == "old_standard"
-        else (x2d.k_rep if look == "reproduction" else x2d.k_std)
-    )
-    k_scene = (2.0**src_baseline_ev) * (0.18 / ACR3_GREY_IN)
-    s_hass = k_scene * (GREY_SCENE / 0.18 * k_eng)
+    if src_baseline_ev is None:
+        src_baseline_ev = src_dcp.baseline_exposure_offset
+    s_hass = scene_gain(x2d, look, tone, src_baseline_ev)
     ttab = float(int(np.clip(cct_phocus, 2000.0, x2d.tbl_max)))
     tmat = float(np.clip(cct_phocus, 2000.0, x2d.mat_max))
     mat_phocus = interp_anchors(x2d.matrices, tmat)

@@ -30,6 +30,8 @@ PROPHOTO_TO_XYZ_SDK = np.array(
     ],
     dtype=np.float64,
 )
+# dng_color_space::SetMatrixToPCS adjusts rounded primaries to map white to D50.
+PROPHOTO_TO_XYZ_SDK *= (D50_XYZ / PROPHOTO_TO_XYZ_SDK.sum(axis=1))[:, None]
 XYZ_TO_PROPHOTO_SDK = np.linalg.inv(PROPHOTO_TO_XYZ_SDK)
 
 # ROMM RGB precise matrices used by AnyCam bridge

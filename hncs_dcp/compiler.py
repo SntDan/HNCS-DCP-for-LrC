@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
@@ -15,14 +14,14 @@ import numpy as np
 
 from .constants import (
     HASS_TO_PP_NORM,
-    ILLUM_TEMP_SDK,
     PP_TO_HASS_NORM,
     PROPHOTO_TO_XYZ_SDK,
     XYZ_D50_TO_HASS,
-    XYZ_TO_PROPHOTO_SDK,
     srgb_decode,
     srgb_encode,
     white_xyz_from_cct_duv,
+    xy_to_temp_tint_dng,
+    xyz_to_xy,
 )
 from .dcp_io import (
     TAG_CALIBRATION_ILLUMINANT_1,
@@ -51,7 +50,6 @@ from .dcp_io import (
 from .dng_sim import (
     SplineAdobe,
     apply_hsv_table,
-    build_inverse_hsm_2d,
     hsv_to_rgb_dng,
     invert_hsm_2d,
     invert_tone_curve_hue_preserving,
@@ -60,8 +58,6 @@ from .dng_sim import (
     rgb_to_hsv_dng,
 )
 from .x2d_hncs import (
-    ACR3_GREY_IN,
-    GREY_SCENE,
     LOOK_DISPLAY_NAMES,
     LOOKS,
     X2dHncsData,
@@ -70,6 +66,7 @@ from .x2d_hncs import (
     hncs_tone_and_look_to_prophoto,
     interp_anchors,
     lookup_2d_ycc,
+    scene_gain,
     solve_phocus_cct_from_white,
 )
 
@@ -87,52 +84,28 @@ def _profile_title(
     return base
 
 
-def _eval_stage2_cct_hsv(
-    pp_grid_rgb: np.ndarray,
-    cct: float,
-    src_dcp: ParsedDcp,
-    x2d_adobe: ParsedDcp,
-    x2d: X2dHncsData,
-    is_repro: bool,
-    inv_x2d_cache: dict[float, np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate Stage 2 scale-invariant (RealSensor -> X2D -> Phocus ColorMap) in ProPhoto HSV."""
-    white_xyz = white_xyz_from_cct_duv(cct, 0.0)
-    pp = pp_grid_rgb.copy()
+def _mired_weight(cct: float, t1: float, t2: float) -> float:
+    """Weight of the second illuminant, including reversed source order."""
+    if t1 == t2:
+        raise ValueError("Two distinct calibration temperatures are required")
+    return float(np.clip((1 / cct - 1 / t1) / (1 / t2 - 1 / t1), 0, 1))
 
-    # 1. Forward source camera HueSatMap(T)
-    w_s = float(
-        np.clip(
-            (1.0 / cct - 1.0 / src_dcp.t1_sdk)
-            / (1.0 / src_dcp.t2_sdk - 1.0 / src_dcp.t1_sdk),
-            0.0,
-            1.0,
-        )
-    )
+
+def _virtual_sensor(
+    pp: np.ndarray, cct: float, src_dcp: ParsedDcp, x2d_adobe: ParsedDcp
+) -> np.ndarray:
+    """Bridge a constant-value grid once per CCT, shared by all tint samples."""
+    w_s = _mired_weight(cct, src_dcp.t1_cie, src_dcp.t2_cie)
     if src_dcp.hsm1 is not None:
         hsm_s = src_dcp.hsm1 * (1.0 - w_s) + src_dcp.hsm2 * w_s
-        pp = apply_hsv_table(pp, hsm_s, encoding=src_dcp.hsm_encoding)
+        pp = apply_hsv_table(pp, hsm_s, clip_value=False)
 
-    # 2. Inverse target X2D Adobe Standard HueSatMap(T)
-    w_d = float(
-        np.clip(
-            (1.0 / cct - 1.0 / x2d_adobe.t1_sdk)
-            / (1.0 / x2d_adobe.t2_sdk - 1.0 / x2d_adobe.t1_sdk),
-            0.0,
-            1.0,
-        )
-    )
+    w_d = _mired_weight(cct, x2d_adobe.t1_cie, x2d_adobe.t2_cie)
     if x2d_adobe.hsm1 is not None:
         hsm_d = x2d_adobe.hsm1 * (1.0 - w_d) + x2d_adobe.hsm2 * w_d
-        if cct not in inv_x2d_cache:
-            inv_x2d_cache[cct] = build_inverse_hsm_2d(
-                hsm_d, hd_inv=180, sd_inv=61, rounds=60
-            )
-        pp = invert_hsm_2d(
-            pp, hsm_d, inv_table=inv_x2d_cache[cct], encoding=x2d_adobe.hsm_encoding
-        )
+        pp = invert_hsm_2d(pp, hsm_d)
 
-    # 3. ProPhoto D50 -> Virtual X2D WB-neutralized RAW -> Hasselblad RGB
+    # ProPhoto D50 -> Virtual X2D WB-neutralized RAW -> Hasselblad RGB
     fm_d = normalize_forward_matrix(x2d_adobe.fm1) * (
         1.0 - w_d
     ) + normalize_forward_matrix(x2d_adobe.fm2) * w_d
@@ -140,25 +113,27 @@ def _eval_stage2_cct_hsv(
     m_pp_to_x2d_wb = np.linalg.inv(fm_d) @ PROPHOTO_TO_XYZ_SDK
     m_pp_to_x2d_wb = np.diag(1.0 / (m_pp_to_x2d_wb @ np.ones(3))) @ m_pp_to_x2d_wb
 
-    _, cct_phocus = solve_phocus_cct_from_white(white_xyz, x2d_adobe, x2d)
+    return np.maximum(pp @ m_pp_to_x2d_wb.T, 0.0)
+
+
+def _phocus_hsv(
+    x2d_wb: np.ndarray, cct_phocus: float, x2d: X2dHncsData, is_repro: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     ttab = float(int(np.clip(cct_phocus, 2000.0, x2d.tbl_max)))
     tmat = float(np.clip(cct_phocus, 2000.0, x2d.mat_max))
     mat_phocus = interp_anchors(x2d.matrices, tmat)
     cam_to_hass = XYZ_D50_TO_HASS @ mat_phocus
     cam_to_hass = np.diag(1.0 / (cam_to_hass @ np.ones(3))) @ cam_to_hass
 
-    x2d_wb = np.maximum(pp @ m_pp_to_x2d_wb.T, 0.0)
-
-    # 4. Phocus 4.1.1 2D YCbCr ColorMap (scale-invariant, no dark_w)
+    # Phocus 4.1.1 2D YCbCr ColorMap (scale-invariant, no dark_w)
     tbl = interp_anchors(x2d.repro_tables if is_repro else x2d.tables, ttab)
     hass_cm = lookup_2d_ycc(
         x2d_wb, tbl, x2d, cam_to_hass=cam_to_hass, apply_dark_desat=False
     )
 
-    # 5. Back to Linear ProPhoto D50
+    # Back to linear ProPhoto D50
     pp_out = np.maximum(hass_cm @ HASS_TO_PP_NORM.T, 0.0)
-    h_out, s_out, v_out = rgb_to_hsv_dng(pp_out)
-    return h_out, s_out, v_out
+    return rgb_to_hsv_dng(pp_out)
 
 
 def _build_stage2_hsm(
@@ -180,64 +155,48 @@ def _build_stage2_hsm(
     v_flat = np.full_like(h_flat, 0.5)
     pp_grid = hsv_to_rgb_dng(h_flat, s_flat, v_flat)
 
-    t1 = 2850.0
-    t2 = 7500.0 if illuminants == "stda-d75" else 6500.0
-    max_sample_t = 8000.0 if illuminants == "stda-d75" else 6500.0
-    mireds = np.linspace(1e6 / max_sample_t, 1e6 / 2850.0, 45)
-    sample_ccts = 1e6 / mireds
+    # Fit at the illuminants actually written. The host clamps outside them,
+    # while Phocus keeps changing. Give the wings limited influence on daylight.
+    t1, t2 = src_dcp.t1_sdk, src_dcp.t2_sdk
+    if illuminants == "stda-d75":
+        t1, t2 = 2850.0, 7500.0
+    mireds = np.linspace(1e6 / 6500, 1e6 / 2850, 45)
+    core = 1e6 / mireds
+    samples = [(t, 2.2 if t > 6000 or t < 3200 else 1.0) for t in core]
+    samples.extend([
+        (2400, 0.3), (2600, 0.7), (2700, 1.0),
+        (7000, 1.0), (7500, 0.7), (8000, 0.3),
+    ])
 
-    inv_x2d_cache: dict[float, np.ndarray] = {}
-    dh_list = []
-    ms_list = []
-    mv_list = []
-    weights = []
-    row_Importance = []
+    weights, targets = [], []
+    for cct, importance in samples:
+        sensor = _virtual_sensor(pp_grid, cct, src_dcp, x2d_adobe)
+        for duv, fraction in ((0.0, 0.5), (-0.006, 0.25), (0.006, 0.25)):
+            white = white_xyz_from_cct_duv(cct, duv)
+            _, temp = solve_phocus_cct_from_white(white, x2d_adobe, x2d)
+            h, s, v = _phocus_hsv(sensor, temp, x2d, is_repro)
+            dh = ((h - h_flat + 3.0) % 6.0 - 3.0) * 60.0
+            ms = s / np.maximum(s_flat, 1e-6)
+            mv = np.clip(v / v_flat, 0.1, 4.0)
+            targets.append(np.stack([dh, ms, mv], axis=-1))
 
-    m1 = 1.0 / t1
-    m2 = 1.0 / t2
-    for cct in sample_ccts:
-        h_out, s_out, v_out = _eval_stage2_cct_hsv(
-            pp_grid, float(cct), src_dcp, x2d_adobe, x2d, is_repro, inv_x2d_cache
-        )
-        dh = ((h_out - h_flat + 3.0) % 6.0 - 3.0) * (360.0 / 6.0)
-        ms = np.where(s_flat > 1e-6, s_out / np.maximum(s_flat, 1e-6), 1.0)
-        mv = np.clip(v_out / v_flat, 0.1, 4.0)
-        dh_list.append(dh)
-        ms_list.append(ms)
-        mv_list.append(mv)
-        g = float(np.clip((1.0 / cct - m2) / (m1 - m2), 0.0, 1.0))
-        weights.append([g, 1.0 - g])
-        # Slight Chebyshev/endpoint emphasis balances error evenly across [2850K, 6500K]
-        imp = 2.2 if (cct > 6000.0 or cct < 3200.0) else 1.0
-        row_Importance.append(math.sqrt(imp))
+            sdk_temp, _ = xy_to_temp_tint_dng(xyz_to_xy(white))
+            w = _mired_weight(sdk_temp, t1, t2)
+            weights.append([1 - w, w, importance * fraction])
 
-    dh_arr = np.asarray(dh_list, dtype=np.float64)
-    # Unwrap hue deltas along CCT relative to the midpoint sample to avoid +/-180 deg cuts
-    mid = len(sample_ccts) // 2
-    ref_dh = dh_arr[mid : mid + 1]
-    dh_arr = ref_dh + ((dh_arr - ref_dh + 180.0) % 360.0 - 180.0)
-    ms_arr = np.asarray(ms_list, dtype=np.float64)
-    mv_arr = np.asarray(mv_list, dtype=np.float64)
-    rw = np.asarray(row_Importance, dtype=np.float64)[:, None]
-    W = np.asarray(weights, dtype=np.float64) * rw
-
-    sol_dh, _, _, _ = np.linalg.lstsq(W, dh_arr * rw, rcond=None)
-    sol_ms, _, _, _ = np.linalg.lstsq(W, ms_arr * rw, rcond=None)
-    sol_mv, _, _, _ = np.linalg.lstsq(W, mv_arr * rw, rcond=None)
-
-    def _pack(dh_v: np.ndarray, ms_v: np.ndarray, mv_v: np.ndarray) -> np.ndarray:
-        dh_v = ((dh_v + 180.0) % 360.0) - 180.0
-        tbl = np.stack([dh_v, np.maximum(ms_v, 0.0), np.maximum(mv_v, 1e-4)], axis=-1)
-        tbl = tbl.reshape(1, hd, sd, 3)
-        # Hard-enforce neutral gray axis invariance (s == 0)
-        tbl[:, :, 0, 0] = 0.0
-        tbl[:, :, 0, 1] = 1.0
-        tbl[:, :, 0, 2] = 1.0
-        return tbl.astype(np.float32)
-
-    return _pack(sol_dh[0], sol_ms[0], sol_mv[0]), _pack(
-        sol_dh[1], sol_ms[1], sol_mv[1]
-    )
+    data = np.asarray(targets)
+    # Unwrap across illuminants before fitting hue and both scales together.
+    hue = data[..., 0]
+    ref = hue[len(hue) // 2].copy()
+    hue[:] = ref + (hue - ref + 180.0) % 360.0 - 180.0
+    design = np.asarray(weights)
+    root = np.sqrt(design[:, 2:3])
+    fit = np.linalg.pinv(design[:, :2] * root) * root.T
+    tables = (fit @ data.reshape(len(data), -1)).reshape(2, 1, hd, sd, 3)
+    tables[..., 0] = (tables[..., 0] + 180.0) % 360.0 - 180.0
+    tables[..., 1:] = np.maximum(tables[..., 1:], [0.0, 1e-4])
+    tables[..., 0, :] = [0.0, 1.0, 1.0]
+    return tables[0].astype(np.float32), tables[1].astype(np.float32)
 
 
 def _build_stage3_and_stage4(
@@ -249,14 +208,7 @@ def _build_stage3_and_stage4(
     look_dims: tuple[int, int, int] = (144, 49, 64),
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Build Stage 3 ProfileToneCurve (256, 2) and Stage 4 ProfileLookTable (V, H, S, 3)."""
-    is_repro = look == "reproduction"
-    k_eng = (
-        x2d.k_old
-        if look == "old_standard"
-        else (x2d.k_rep if is_repro else x2d.k_std)
-    )
-    k_scene = (2.0**src_baseline_ev) * (0.18 / ACR3_GREY_IN)
-    s_hass = k_scene * (GREY_SCENE / 0.18 * k_eng)
+    s_hass = scene_gain(x2d, look, tone, src_baseline_ev)
 
     y_peak_p3 = (
         compute_soft_hdr_p3_peak(x2d, look, s_hass) if tone == "soft-hdr" else None
@@ -280,16 +232,11 @@ def _build_stage3_and_stage4(
     y_raw = pp_neut_out[:, 1].copy()
     y_raw[0] = 0.0
 
-    # Ensure strictly monotonic C1 Bezier curve for SplineAdobe inversion (no flat plateau).
-    # When y_raw clips to 1.0 before u = 1.0 (e.g. phocus-sdr with s_hass > 1), use a gentle
-    # Hermite/PCHIP-friendly transition over the knee into a tiny positive ramp [0.9992 -> 1.0].
+    # Keep the SDR spline invertible through a clipped white plateau.
     has_plateau = bool(np.any(y_raw[:-2] >= 0.9995))
     y_max_target = 0.9992 if has_plateau else 1.0
     y_pts = y_raw * y_max_target
     if has_plateau:
-        # Smooth the sharp slope corner around peak white with a 5-point cosine blend
-        knee_idx = int(np.argmax(y_raw >= 0.9995))
-        # Ensure strict monotonicity from knee onward first
         eps_ramp = 1e-3
         for i in range(1, n_pts):
             min_step = eps_ramp * (u_pts[i] - u_pts[i - 1])
@@ -324,7 +271,9 @@ def _build_stage3_and_stage4(
             min_step = 1e-4 * (u_pts[i] - u_pts[i - 1])
             if y_pts[i] <= y_pts[i - 1] + min_step:
                 y_pts[i] = y_pts[i - 1] + min_step
-        y_pts = y_pts / y_pts[-1]
+        # SDR mandates (1,1). Localize missing headroom to the white end
+        # instead of rescaling every midtone (especially Old Standard).
+        y_pts += (1.0 - y_pts[-1]) * u_pts**64
 
     y_pts[0] = 0.0
     y_pts[-1] = 1.0
@@ -352,7 +301,6 @@ def _build_stage3_and_stage4(
 
     # Build (vd, hd, sd) grid
     vv, hh, ss = np.meshgrid(v_lin_eval, h_vec, s_vec, indexing="ij")
-    _, _, _, = vv, hh, ss
     vv_enc = np.broadcast_to(v_enc_eval[:, None, None], vv.shape)
 
     pp_in = hsv_to_rgb_dng(hh.reshape(-1), ss.reshape(-1), vv.reshape(-1))
@@ -371,6 +319,12 @@ def _build_stage3_and_stage4(
     dh = ((h_x - h_in_flat + 3.0) % 6.0 - 3.0) * (360.0 / 6.0)
     ms = np.where(s_in_flat > 1e-6, s_x / np.maximum(s_in_flat, 1e-6), 1.0)
     mv = v_enc_x / np.maximum(v_enc_in_flat, 1e-9)
+
+    # Rounding in the P3 matrix gives clipped whites a tiny residual hue.
+    # Do not interpolate that arbitrary angle into neighbouring highlights.
+    achromatic = np.ptp(pp_target, axis=1) <= 5e-4 * pp_target.max(axis=1)
+    dh[achromatic] = 0.0
+    ms[achromatic] = 0.0
 
     look_tbl = np.stack(
         [dh, np.maximum(ms, 0.0), np.maximum(mv, 0.0)], axis=-1
@@ -393,7 +347,7 @@ def _build_stage3_and_stage4(
     )
 
 
-def _extrapolate_d75_matrices(src_dcp: ParsedDcp) -> tuple[np.ndarray, np.ndarray]:
+def _extrapolate_d75_matrices(src_dcp: ParsedDcp) -> tuple[np.ndarray, np.ndarray | None]:
     """Compute D75 (7500K) ColorMatrix2 & ForwardMatrix2 from source StdA (2850K) + D65 (6500K)."""
     t1 = src_dcp.t1_sdk
     t2 = src_dcp.t2_sdk
@@ -402,7 +356,6 @@ def _extrapolate_d75_matrices(src_dcp: ParsedDcp) -> tuple[np.ndarray, np.ndarra
     m_d75 = (1.0 / 7500.0 - 1.0 / t1) / (1.0 / t2 - 1.0 / t1)
     cm_d75 = (1.0 - m_d75) * cm1 + m_d75 * cm2
 
-    fm1 = normalize_forward_matrix(src_dcp.fm1)
     fm2 = normalize_forward_matrix(src_dcp.fm2)
     # Clamp FM above 6500K (per DNG standard clamped mired behavior) -> matches D65 matrix
     return cm_d75, fm2
@@ -420,7 +373,7 @@ def compile_hncs_dcp(
     profile_name: str | None = None,
     hsm_dims: tuple[int, int] = (180, 61),
     look_dims: tuple[int, int, int] = (144, 49, 64),
-    stage2_cache: dict[tuple[bool, str, int, int], tuple[np.ndarray, np.ndarray]] | None = None,
+    stage2_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[list[tuple[int, int, Any]], str, float]:
     """Compile a clean-room dual-illuminant HNCS .dcp tag specification.
 
@@ -438,6 +391,14 @@ def compile_hncs_dcp(
     src_dcp = parse_dcp(src_dcp_path)
     x2d_adobe = parse_dcp(x2d_dcp_path)
 
+    for profile in (src_dcp, x2d_adobe):
+        if profile.hsm1 is not None and profile.hsm1.shape[0] != 1:
+            raise ValueError(f"{profile.model}: expected a value-independent HueSatMap")
+    if x2d_adobe.fm1 is None:
+        raise ValueError("The virtual X2D profile requires ForwardMatrix tags")
+    if illuminants == "stda-d75" and (src_dcp.ill1, src_dcp.ill2) != (17, 21):
+        raise ValueError("The legacy D75 option requires a StdA/D65 source")
+
     cm1 = src_dcp.cm1
     fm1 = src_dcp.fm1
     if illuminants == "stda-d65":
@@ -452,7 +413,10 @@ def compile_hncs_dcp(
 
     is_repro = look == "reproduction"
     hd, sd = hsm_dims
-    cache_key = (is_repro, illuminants, hd, sd)
+    cache_key = (
+        Path(src_dcp_path).resolve(), Path(x2d_dcp_path).resolve(),
+        id(x2d_data), is_repro, illuminants, hd, sd,
+    )
     if stage2_cache is not None and cache_key in stage2_cache:
         hsm1, hsm2 = stage2_cache[cache_key]
     else:

@@ -3,7 +3,7 @@
 # LicenseRef-PerryLink-GPLNC-1.0). See LICENSE and NOTICE for full terms.
 # No license is granted to Anthropic, PBC or any other Excluded Party. There is NO WARRANTY.
 
-"""Exact NumPy port of Adobe DNG SDK camera-to-sRGB pipeline and HSV table tools."""
+"""SDR DNG profile simulator and linear virtual-sensor HSV tools."""
 
 from __future__ import annotations
 
@@ -147,26 +147,20 @@ def lookup_hsv_table(
     return deltas, v_enc
 
 
-def apply_hsv_table(rgb: np.ndarray, table: np.ndarray, encoding: int = 0) -> np.ndarray:
-    """Exact DNG SDK RefBaselineHueSatMap for HueSatMap (V=1) or LookTable (V>=2)."""
-    if table.shape[0] < 2 and encoding == 1:
-        x = srgb_encode(np.maximum(rgb, 0.0))
-        h, s, v = rgb_to_hsv_dng(x)
-        deltas, _ = lookup_hsv_table(h, s, v, table, encoding=0)
-        h_out = h + deltas[..., 0] * (6.0 / 360.0)
-        s_out = np.clip(s * deltas[..., 1], 0.0, 1.0)
-        v_out = np.maximum(v * deltas[..., 2], 0.0)
-        return srgb_decode(hsv_to_rgb_dng(h_out, s_out, v_out))
+def apply_hsv_table(
+    rgb: np.ndarray, table: np.ndarray, encoding: int = 0, *, clip_value: bool = True
+) -> np.ndarray:
+    """SDR DNG clips V. The intermediate virtual sensor must retain headroom."""
     h, s, v = rgb_to_hsv_dng(rgb)
     deltas, v_enc = lookup_hsv_table(h, s, v, table, encoding=encoding)
-    h_out = h + deltas[..., 0] * (6.0 / 360.0)
+    h_out = h + deltas[..., 0] / 60.0
     s_out = np.clip(s * deltas[..., 1], 0.0, 1.0)
-    if table.shape[0] < 2:
-        v_out_enc = np.maximum(v_enc * deltas[..., 2], 0.0)
-        v_out = srgb_decode(v_out_enc) if encoding == 1 else v_out_enc
-    else:
-        v_out_enc = np.clip(v_enc * deltas[..., 2], 0.0, 1.0)
-        v_out = srgb_decode(v_out_enc) if encoding == 1 else v_out_enc
+    v_out = np.maximum(v_enc * deltas[..., 2], 0.0)
+    if clip_value:
+        v_out = np.minimum(v_out, 1.0)
+    # DNG 1.7.1 p. 64: the encoding tag is inapplicable when ValueDivisions = 1.
+    if table.shape[0] > 1 and encoding == 1:
+        v_out = srgb_decode(v_out)
     return hsv_to_rgb_dng(h_out, s_out, v_out)
 
 
@@ -206,8 +200,10 @@ def invert_hsm_2d(
     encoding: int = 0,
     rounds: int = 40,
 ) -> np.ndarray:
-    """Invert a 2D (V=1) HueSatMap on linear ProPhoto RGB."""
-    x = srgb_encode(np.maximum(rgb, 0.0)) if encoding == 1 else np.maximum(rgb, 0.0)
+    """Invert a 2D HueSatMap. V=1 ignores encoding, as in the forward pass."""
+    if table.shape[0] != 1:
+        raise ValueError("2D inverse requires V=1 HueSatMap")
+    x = np.maximum(rgb, 0.0)
     h1, s1, v1 = rgb_to_hsv_dng(x)
     if inv_table is not None:
         d0, _ = lookup_hsv_table(h1, s1, v1, inv_table, encoding=0)
@@ -224,7 +220,7 @@ def invert_hsm_2d(
         s = np.clip(s1 / np.maximum(deltas[..., 1], 1e-4), 0.0, 1.0)
     deltas, _ = lookup_hsv_table(h, s, v1, table, encoding=0)
     out = hsv_to_rgb_dng(h, s, v1 / np.maximum(deltas[..., 2], 1e-4))
-    return srgb_decode(out) if encoding == 1 else out
+    return out
 
 
 class SplineAdobe:
@@ -405,7 +401,7 @@ def render_dcp_to_srgb(
     prof: ParsedDcp,
     exposure_ev: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Simulate exact Adobe DNG SDK / LrC rendering of `cam_rgb` through `prof`.
+    """Simulate the SDR profile stages without auto black or per-file camera calibration.
 
     Returns (srgb_oetf, prophoto_linear_final).
     """
@@ -432,19 +428,16 @@ def render_dcp_to_srgb(
     if prof.look is not None:
         pp = apply_hsv_table(pp, prof.look, encoding=prof.look_encoding)
 
-    # 5. ProfileToneCurve (hue-preserving)
-    if prof.tone_curve is not None:
-        tab_4097 = SplineAdobe(prof.tone_curve).table_4097()
-        pp = apply_tone_curve_hue_preserving(pp, tab_4097)
+    # The SDK composes negative exposure into the 1D curve before RGBTone.
+    if prof.tone_curve is not None or expo < 0.0:
+        grid = np.linspace(0.0, 1.0, 4097)
+        if expo < 0.0:
+            slope = 2.0**expo
+            grid = slope * grid + (1.0 - slope) * (np.maximum(grid - 0.25, 0.0) / 0.75)**2
+        if prof.tone_curve is not None:
+            grid = np.clip(SplineAdobe(prof.tone_curve)(grid), 0.0, 1.0)
+        pp = apply_tone_curve_hue_preserving(pp, grid)
 
-    # 6. Negative exposure (if expo < 0)
-    if expo < 0.0:
-        slope = 2.0**expo
-        a = (16.0 / 9.0) * (1.0 - slope)
-        b = slope - 0.5 * a
-        c = 1.0 - a - b
-        pp = np.where(pp <= 0.25, pp * slope, (a * pp + b) * pp + c)
-
-    # 7. ProPhoto D50 -> sRGB D65 OETF
+    # 6. ProPhoto D50 -> sRGB D65 OETF
     srgb_lin = np.clip(pp @ PROPHOTO_TO_SRGB_LINEAR.T, 0.0, 1.0)
     return srgb_encode(srgb_lin), pp

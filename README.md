@@ -1,8 +1,8 @@
 # HNCS-DCP-for-LrC
 
-将哈苏自然色彩科学（HNCS，X2D 100C / Phocus 4.1.1）编译为适配 Adobe Lightroom Classic / Camera Raw 的原生 `.dcp` 配置文件，支持任意已被 ACR/DNG 收录的相机（佳能、索尼、尼康、富士等）。工具直接使用逆向还原的 Phocus 色彩管线——包括多色温矩阵、二维 YCbCr 色表、暗部去饱和、16-bit 胶片曲线与高光滚降算法，不依赖拍色卡拟合。
+将哈苏自然色彩科学（X2D 100C / Phocus 4.1.1 参考模型）编译为 Lightroom Classic / Camera Raw 的原生 `.dcp`。支持具有兼容三通道 Adobe Standard 配置的相机。程序从多色温矩阵、YCbCr 色表、暗部去饱和和胶片曲线计算颜色，不需要用户拍摄色卡。
 
-实现上，程序读取本机已安装的 `Adobe Standard` 配置文件，通过双 DCP 矩阵对消将源相机传感器信号映射到虚拟 X2D 100C 空间，再编译为标准 DNG 1.4 双光源 `.dcp`。导入 Lightroom Classic 后，色温/色调滑块可随现场光源正常插值，曝光、高光、阴影等基础调整也完全保留原生行为，不会因为正 `BaselineExposureOffset` 导致白场变灰。
+默认每个机型只生成一份 **HNCS - Standard**。暖光、日光、阴影和手动白平衡共用这一份配置。保留源配置的光源标签和矩阵，Lightroom 使用当前白平衡在两张色表之间插值，不写固定色温或 Tint 偏移。
 
 > 本项目是非官方工具，与 Hasselblad、Canon、Adobe 无关联、无授权。仓库不包含厂商 `.bin` 资源、第三方 `.dcp` 文件或原始 RAW 样片。
 
@@ -24,17 +24,14 @@ pip install numpy
 # 查看本机可用的相机型号
 python build_hncs_dcp.py --list-cameras --search "R6"
 
-# 生成默认两款（Standard + Soft Highlight）并安装到用户 CameraProfiles/HNCS 目录
+# 生成一份 Standard 并安装到用户 CameraProfiles/HNCS 目录
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --install
 
 # 生成全部 7 款配置并安装
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --looks all --tone both --install
 
-# 同步生成 Adobe 自动压黑版本（DefaultBlackRender=0），文件名追加 " (Auto Black)"
+# 生成 Adobe 自动压黑版本（DefaultBlackRender=0），文件名追加 " (Auto Black)"
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --looks all --tone both --auto-black --install
-
-# 使用 StdA + D75 双光源锚点（适合冷调阴影或蓝调时刻）
-python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --illuminants stda-d75 --install
 
 # 手动指定输入 .dcp 或 Adobe Standard 目录（Linux 或自定义安装路径）
 python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-dir "/path/to/Adobe Standard"
@@ -46,7 +43,7 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 
 | 名称 | 参数组合 | 说明 |
 | --- | --- | --- |
-| `HNCS - Standard` | `standard` + `phocus-sdr` | Phocus 4.1.1 桌面端 SDR 默认直出曲线与色彩。 |
+| `HNCS - Standard` | `standard` + `phocus-sdr` | 参考 Phocus Standard SDR，包含下述曝光校准。 |
 | `HNCS - Soft Highlight` | `standard` + `soft-hdr` | HDR 曲线配合前置 `HighlightStrength=50` 与 `Y=0.35` 有理软肩，高光过渡更缓和。 |
 | `HNCS - Saturated` | `saturated` + `phocus-sdr` | 在 `Standard` 基础上沿 CIE L\* 保色相提升 `1.10×` 饱和度。 |
 | `HNCS - Extra Contrast` | `extra_contrast` + `phocus-sdr` | 应用 Phocus `gamma=1.20` 与 S6 分段反差曲线。 |
@@ -60,34 +57,31 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 
 ## 实现原理
 
-DNG 规范中只有 `ColorMatrix1/2`、`ForwardMatrix1/2` 和 `ProfileHueSatMapData1/2` 会随色温插值，`ProfileToneCurve` 与 `ProfileLookTable` 为静态单表。编译器按以下四层拆分 Phocus 4.1.1 HNCS 管线，并省略 Tag `50932`（`ProfileCalibrationSignature`）：
+1. **白平衡**。默认沿用源配置的光源顺序、ColorMatrix 和可用的 ForwardMatrix，省略 `ProfileCalibrationSignature`（50932）。带有独立机身校准矩阵的文件仍需核对白平衡。
+2. **双光源色表**。在 2850–6500 K 间均匀采样 45 个倒色温点，加入 2400、2600、2700、7000、7500、8000 K。每个色温计算 Duv 为 0 和 ±0.006 的白点，将源 HSM、X2D 逆 HSM、Phocus 矩阵和二维色表合并，按输出光源实际插值权重拟合两张 `180×61×1` HSM。Duv 用于降低拟合对单一白点轨迹的依赖。显影时双光源 DCP 没有独立的 Tint 色表。
+3. **影调**。将曝光增益折入 256 点中性曲线和 LookTable，不写 `BaselineExposureOffset`（51109）。采用 Standard 胶片曲线的四种 SDR 风格共用 −0.25 EV 经验校准。Soft Highlight、Old Standard 和 Reproduction 保留各自的基准。RAW 的逐帧曝光由显影软件处理。
+4. **颜色和高光**。`144×49×64` 的 sRGB-V LookTable 包括暗部去饱和、胶片曲线、风格调整、P3 色域处理和 Adobe 保色相曲线的预逆。接近白色的无彩节点不传递不稳定的色相角。
 
-1. **双光源矩阵**：原样保留源相机 `Adobe Standard.dcp` 的 `ColorMatrix1/2` 与 `ForwardMatrix1/2`，确保白平衡与 `As Shot` 读数不变。
-2. **`ProfileHueSatMapData1/2`（`180×61×1`，线性，双光源）**：在 `[2850 K, 6500 K]` 的 45 个 mired 采样点上，把「源相机 HSM → X2D Adobe HSM⁻¹ → Phocus 矩阵与二维 BT.601 YCbCr 色表」拟合为随色温插值的最小二乘表。采用 DNG 1.4 双光源而非 DNG 1.6 三光源，避免二维 `Tint` 权重泄露和兼容性问题。
-3. **`ProfileToneCurve`（256 点 `SplineAdobe`）**：编码中性灰阶调曲线并折叠基准曝光增益。不写入正 `BaselineExposureOffset`（Tag `51109`），避开 LrC PV15.4+ 自适应高光滚降导致的白场变灰。
-4. **`ProfileLookTable`（`144×49×64`，sRGB-V）**：依次执行 `CColorCorrect` 暗部去饱和（`5627.46 / 65535`，幅度 `0.123`）、16-bit 胶片曲线、`soft-hdr` 高光压缩、CIE L\* 阶调预设、Display P3 色域处理，以及 Adobe `RefBaselineRGBTone` 保色相曲线的闭式预逆。
+## 验证和限制
 
-## 仿真验证
+运行 `python tests/verify_pipeline.py` 验证 R6 Mark II 编译文件的读回、白平衡、灰阶、色差分位数和文件标签。每个白点生成 2500 个候选颜色，剔除超出相机范围的点后另测 64 级灰阶。以下为 Standard 与未拆分模型的模拟 ΔE₀₀，不能用于推断真实 LrC 导出的误差。
 
-运行 `python tests/verify_pipeline.py` 可对 DNG SDK 仿真管线与未拆解的完整参考模型（2,500 个随机色样 + 64 级灰阶）做端到端对比。以下为 Canon EOS R6 Mark II 实测结果：
+| 白点 | 中位 | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| 2400 K | 0.895 | 3.457 | 5.795 |
+| 2850 K | 0.193 | 0.878 | 1.516 |
+| 4200 K | 0.203 | 0.933 | 1.448 |
+| 5000 K | 0.227 | 0.975 | 1.636 |
+| 5550 K | 0.109 | 0.488 | 1.012 |
+| D65 | 0.231 | 0.989 | 2.295 |
+| 8000 K | 1.042 | 3.688 | 5.336 |
 
-| 色温 | `As Shot` 色温/色调偏差 | 灰阶最大 `ΔC*` | `HNCS - Standard` 中位 / P95 `ΔE₀₀` | `HNCS - Soft Highlight` 中位 / P95 `ΔE₀₀` |
-| :---: | :---: | :---: | :---: | :---: |
-| `2850 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.185 / 0.918` | `0.188 / 0.871` |
-| `3100 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.131 / 0.441` | `0.144 / 0.452` |
-| `3500 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.116 / 0.603` | `0.132 / 0.592` |
-| `4200 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.161 / 0.820` | `0.195 / 0.831` |
-| `5000 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.190 / 0.828` | `0.207 / 0.958` |
-| `5550 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.103 / 0.459` | `0.115 / 0.514` |
-| `6500 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.297 / 1.316` | `0.319 / 1.299` |
+可选外部对照使用第二代 X2D 的公开色块测量（© [Thomas Hammoudi](https://github.com/ThomasHMD/hncs-lightroom-profile/tree/f3e9f7fea33dd13d0e64c447198a63215a451465/data) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。将两个 `samples-pass*.npz` 放在同一目录，运行 `python tests/verify_phocus.py "数据目录"`。脚本使用初代 X2D 配置作为源和目标，按原始 WB 与逐帧基准曝光模拟，比较每张照片的色块中位 ΔE₀₀。
 
-`HNCS - Reproduction` 在 `5550 K` 下灰阶最大 `ΔC* = 0.025`，中位 / P95 `ΔE₀₀ = 0.107 / 0.509`；二维 sRGB 编码 HueSatMap 正逆往返误差 `1.30e-08`。
+在 170 张照片、564651 个均匀色块上，Standard 的照片中位 ΔE₀₀ 为 2.45，P95 为 4.35。两批数据均参与曝光选择，未做独立留出验证。此结果不衡量跨机身传感器转换，−0.25 EV 在其他相机上的收益需要实拍核对。
 
-## 已知限制
-
-- 默认 `stda-d65` 在高于 `6500 K` 时会按 DNG 规范截断在 D65；常拍冷调阴影或蓝调时刻可额外编译 `--illuminants stda-d75` 版本。
-- DNG 双光源模型无法完整覆盖荧光灯、窄带 LED 等非连续光谱。
-- `.dcp` 只做逐像素色彩与影调映射，不改变传感器本身的动态范围与信噪比，也不包含降噪或镜头校正（可在 LrC 中正常开启）。
+- 双光源区间外使用最近端点。扩展拟合降低部分极端色温的误差，个别中间色温误差会增加。`--illuminants stda-d75` 保留给旧工作流，默认无需切换。
+- 不支持四通道矩阵和随明度变化的源 HSM。荧光灯、窄带 LED、空间降噪和镜头修正超出逐像素双光源模型的覆盖范围。
 
 ## 参考与许可
 
@@ -99,9 +93,9 @@ DNG 规范中只有 `ColorMatrix1/2`、`ForwardMatrix1/2` 和 `ProfileHueSatMapD
 
 # HNCS-DCP-for-LrC
 
-Compiles Hasselblad Natural Colour Solution (HNCS, X2D 100C / Phocus 4.1.1) into native `.dcp` camera profiles for Adobe Lightroom Classic and Camera Raw, supporting any ACR/DNG-supported camera (Canon, Sony, Nikon, Fujifilm, etc.). It ports the reverse-engineered Phocus color pipeline—multi-CCT matrices, 2D YCbCr color maps, shadow desaturation, 16-bit film curves, and highlight roll-off—rather than relying on ColorChecker fitting.
+Builds native Lightroom Classic / Camera Raw profiles from an X2D 100C / Phocus 4.1.1 HNCS model. The compiler uses compatible three-channel Adobe Standard profiles, multi-temperature matrices, YCbCr maps, shadow desaturation and film curves.
 
-Under the hood, it reads locally installed `Adobe Standard` profiles and uses same-calibrator dual-DCP cancellation to project the source camera into virtual X2D 100C sensor space, then emits a standard DNG 1.4 dual-illuminant `.dcp`. In Lightroom Classic, White Balance (Temp/Tint) interpolates normally with scene lighting, and Exposure, Highlights, and Shadows retain native behavior without positive `BaselineExposureOffset` dimming whites.
+The default command builds **one HNCS - Standard profile per camera** for warm light, daylight, shade and manual white balance. The original calibration illuminants and camera matrices stay in place. No fixed temperature or tint shift is applied.
 
 > Unofficial tool, not affiliated with or endorsed by Hasselblad, Canon, or Adobe. This repository does not include vendor `.bin` assets, third-party `.dcp` profiles, or RAW sample files.
 
@@ -121,17 +115,14 @@ On first run, `hasselblad_x2d.bin` is fetched from `benbaobaoshigemi/AnyCam` (co
 # List locally available camera models
 python build_hncs_dcp.py --list-cameras --search "R6"
 
-# Build default pair (Standard + Soft Highlight) and install to CameraProfiles/HNCS
+# Build one Standard profile and install to CameraProfiles/HNCS
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --install
 
 # Build and install all 7 profiles
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --looks all --tone both --install
 
-# Also build Adobe auto-black variants (DefaultBlackRender=0, suffixed " (Auto Black)")
+# Build Adobe auto-black variants (DefaultBlackRender=0, suffixed " (Auto Black)")
 python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --looks all --tone both --auto-black --install
-
-# Use StdA + D75 anchors for cool shadows or blue hour
-python build_hncs_dcp.py --camera "Canon EOS R6 Mark II" --illuminants stda-d75 --install
 
 # Explicit paths for Linux or custom installations
 python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-dir "/path/to/Adobe Standard"
@@ -143,7 +134,7 @@ Restart Lightroom Classic after installing and select profiles under **Develop �
 
 | Name | Options | Description |
 | --- | --- | --- |
-| `HNCS - Standard` | `standard` + `phocus-sdr` | Phocus 4.1.1 desktop SDR default curve and color. |
+| `HNCS - Standard` | `standard` + `phocus-sdr` | Phocus Standard SDR approximation with the exposure calibration below. |
 | `HNCS - Soft Highlight` | `standard` + `soft-hdr` | HDR curve with pre-applied `HighlightStrength=50` and a `Y=0.35` rational soft shoulder for smoother highlights. |
 | `HNCS - Saturated` | `saturated` + `phocus-sdr` | `Standard` with `1.10×` hue-preserving saturation boost in CIE L\*. |
 | `HNCS - Extra Contrast` | `extra_contrast` + `phocus-sdr` | Phocus `gamma=1.20` with S6 segmented contrast curve. |
@@ -157,34 +148,21 @@ Hasselblad HNCS (Phocus) keeps a restrained tonal curve with more open shadows, 
 
 ## How It Works
 
-In DNG `.dcp` files, only `ColorMatrix1/2`, `ForwardMatrix1/2`, and `ProfileHueSatMapData1/2` interpolate with CCT; `ProfileToneCurve` and `ProfileLookTable` are static. The compiler splits the Phocus 4.1.1 HNCS pipeline across four stages and omits Tag `50932` (`ProfileCalibrationSignature`):
+1. **White balance.** Preserve source illuminants, ColorMatrix and available ForwardMatrix tags in their original order. Check files with individual camera calibration separately because the generated profile omits `ProfileCalibrationSignature` (50932).
+2. **Dual-illuminant fit.** Evaluate 45 samples evenly spaced in reciprocal temperature between 2850 and 6500 K plus 2400, 2600, 2700, 7000, 7500 and 8000 K. At each temperature, evaluate Duv 0 and ±0.006. Fit the source HSM, inverse target HSM, Phocus matrices and YCbCr maps to two `180×61×1` tables using the output illuminants. Tint variation enters the fit only. The host interpolates these tables by temperature.
+3. **Tone.** Fold gain into a 256-point curve and LookTable. Omit `BaselineExposureOffset` (51109). The four SDR looks based on the Standard film curve share a −0.25 EV empirical adjustment. Soft Highlight, Old Standard and Reproduction retain their own gain. The host handles each file’s baseline exposure.
+4. **LookTable.** The `144×49×64` sRGB-V table models shadow desaturation, film response, look adjustments, P3 gamut handling and the inverse of the Adobe hue-preserving tone curve. Nearly achromatic highlights discard unstable hue angles.
 
-1. **Dual-illuminant matrices**: Keeps the source camera `Adobe Standard.dcp` `ColorMatrix1/2` and `ForwardMatrix1/2` intact so `As Shot` Temp/Tint readings do not drift.
-2. **`ProfileHueSatMapData1/2` (`180×61×1`, linear, dual-illuminant)**: Fits `Source HSM → X2D Adobe HSM⁻¹ → Phocus matrix + 2D BT.601 YCbCr map` over 45 mired samples in `[2850 K, 6500 K]` as a least-squares pair. Uses DNG 1.4 dual-illuminant instead of DNG 1.6 tri-illuminant to avoid 2D `Tint`-plane weight leakage and compatibility issues.
-3. **`ProfileToneCurve` (256-point `SplineAdobe`)**: Stores the neutral tone curve with baseline exposure gain folded in. Omits positive `BaselineExposureOffset` (Tag `51109`) to avoid PV15.4+ adaptive highlight roll-off dimming whites.
-4. **`ProfileLookTable` (`144×49×64`, sRGB-V)**: Runs `CColorCorrect` shadow desaturation (`5627.46 / 65535`, strength `0.123`), 16-bit film curve, optional `soft-hdr` highlight compression, CIE L\* gradation, Display P3 gamut handling, and the closed-form inverse of Adobe's hue-preserving `RefBaselineRGBTone`.
+## Verification and limits
 
-## Verification
+Run `python tests/verify_pipeline.py` for R6 Mark II round-trip, WB, gray-ramp, color percentile and tag checks. The table in the Chinese section measures factorization error against the model. Real Lightroom output needs separate testing.
 
-Run `python tests/verify_pipeline.py` to benchmark the compiled DCP through a DNG SDK simulator against the unfactorized reference pipeline (2,500 random colors + 64 neutral grays). Results for Canon EOS R6 Mark II:
+For an external check, place both `samples-pass*.npz` files from the second-generation X2D measurements (© [Thomas Hammoudi](https://github.com/ThomasHMD/hncs-lightroom-profile/tree/f3e9f7fea33dd13d0e64c447198a63215a451465/data) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) in one directory. Run `python tests/verify_phocus.py "data-directory"`. The simulator uses first-generation X2D profiles for both source and target, with as-shot WB and per-file baseline exposure.
 
-| Scene CCT | `As Shot` Temp/Tint Drift | Max Gray `ΔC*` | `HNCS - Standard` Med / P95 `ΔE₀₀` | `HNCS - Soft Highlight` Med / P95 `ΔE₀₀` |
-| :---: | :---: | :---: | :---: | :---: |
-| `2850 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.185 / 0.918` | `0.188 / 0.871` |
-| `3100 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.131 / 0.441` | `0.144 / 0.452` |
-| `3500 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.116 / 0.603` | `0.132 / 0.592` |
-| `4200 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.161 / 0.820` | `0.195 / 0.831` |
-| `5000 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.190 / 0.828` | `0.207 / 0.958` |
-| `5550 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.103 / 0.459` | `0.115 / 0.514` |
-| `6500 K` | `0.00 K / 0.00` | `0.025` / `0.017` | `0.297 / 1.316` | `0.319 / 1.299` |
+Across 170 photos and 564,651 uniform patches, the median per-photo ΔE₀₀ is 2.45 and P95 is 4.35. Both batches informed exposure selection. Independent validation and cross-camera measurements remain necessary.
 
-`HNCS - Reproduction` at `5550 K`: gray max `ΔC* = 0.025`, med / P95 `ΔE₀₀ = 0.107 / 0.509`. 2D sRGB-encoded HueSatMap forward/inverse roundtrip error: `1.30e-08`.
-
-## Limitations
-
-- The default `stda-d65` build clamps above `6500 K` per DNG rules; build with `--illuminants stda-d75` if you frequently shoot cool shadows or blue hour.
-- Dual-illuminant interpolation cannot fully represent discontinuous spectra such as fluorescent lamps or narrow-band LEDs.
-- `.dcp` profiles only handle per-pixel color and tone mapping; they do not add sensor dynamic range/SNR or include noise reduction or lens corrections (enable those normally in LrC).
+- Outside the calibration range the host uses the closest endpoint. Fitting the extremes can increase errors at some intermediate temperatures. The legacy `--illuminants stda-d75` option remains available.
+- Four-channel matrices and value-dependent source HSMs are unsupported. Discontinuous spectra, denoising and lens corrections lie outside this per-pixel model.
 
 ## Attribution & License
 
