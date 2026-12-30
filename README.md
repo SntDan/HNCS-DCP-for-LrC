@@ -60,7 +60,7 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 1. **白平衡**。默认沿用源配置的光源顺序、ColorMatrix 和可用的 ForwardMatrix，省略 `ProfileCalibrationSignature`（50932）。带有独立机身校准矩阵的文件仍需核对白平衡。
 2. **双光源色表**。在 2850–6500 K 间均匀采样 45 个倒色温点，加入 2400、2600、2700、7000、7500、8000 K。每个色温计算 Duv 为 0 和 ±0.006 的白点，将源 HSM、X2D 逆 HSM、Phocus 矩阵和二维色表合并，按输出光源实际插值权重拟合两张 `180×61×1` HSM。Duv 用于降低拟合对单一白点轨迹的依赖。显影时双光源 DCP 没有独立的 Tint 色表。
 3. **影调**。将曝光增益折入 256 点中性曲线和 LookTable，不写 `BaselineExposureOffset`（51109）。采用 Standard 胶片曲线的四种 SDR 风格共用 −0.25 EV 经验校准。Soft Highlight、Old Standard 和 Reproduction 保留各自的基准。RAW 的逐帧曝光由显影软件处理。
-4. **颜色和高光**。`144×49×64` 的 sRGB-V LookTable 包括暗部去饱和、胶片曲线、风格调整、P3 色域处理和 Adobe 保色相曲线的预逆。接近白色的无彩节点不传递不稳定的色相角。
+4. **颜色和高光**。`144×49×64` 的 sRGB-V LookTable 包括暗部去饱和、胶片曲线、风格调整和 Adobe 保色相曲线的预逆。SDR 从线性 Hasselblad RGB 直接转到 ProPhoto D50，避免在导出前裁切到 Display P3。Soft Highlight 仍在 P3 中处理高光。接近白色的无彩节点不传递不稳定的色相角。
 
 ## 验证和限制
 
@@ -68,17 +68,21 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 
 | 白点 | 中位 | P95 | P99 |
 | --- | ---: | ---: | ---: |
-| 2400 K | 0.895 | 3.457 | 5.795 |
-| 2850 K | 0.193 | 0.878 | 1.516 |
-| 4200 K | 0.203 | 0.933 | 1.448 |
-| 5000 K | 0.227 | 0.975 | 1.636 |
-| 5550 K | 0.109 | 0.488 | 1.012 |
-| D65 | 0.231 | 0.989 | 2.295 |
-| 8000 K | 1.042 | 3.688 | 5.336 |
+| 2400 K | 0.895 | 3.467 | 5.791 |
+| 2850 K | 0.192 | 0.882 | 1.503 |
+| 4200 K | 0.203 | 0.934 | 1.475 |
+| 5000 K | 0.226 | 0.972 | 1.636 |
+| 5550 K | 0.109 | 0.495 | 1.025 |
+| D65 | 0.231 | 0.989 | 2.240 |
+| 8000 K | 1.043 | 3.677 | 5.287 |
+
+另用 5 万个线性 Hasselblad RGB 随机样本，单独检验写入 DCP 的 Standard 色表和曲线。以直接转 XYZ 的胶片曲线输出为参照，将预测 L* 替换为参考 L* 后计算 ΔE₀₀。对 17,800 个任一线性 P3 分量低于 −0.01 或高于 1.01 的样本，中位数从 1.956 降至 0.0185，P95 从 5.901 降至 0.0845。这项测试不经过相机矩阵。
 
 可选外部对照使用第二代 X2D 的公开色块测量（© [Thomas Hammoudi](https://github.com/ThomasHMD/hncs-lightroom-profile/tree/f3e9f7fea33dd13d0e64c447198a63215a451465/data) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。将两个 `samples-pass*.npz` 放在同一目录，运行 `python tests/verify_phocus.py "数据目录"`。脚本使用初代 X2D 配置作为源和目标，按原始 WB 与逐帧基准曝光模拟，比较每张照片的色块中位 ΔE₀₀。
 
 在 170 张照片、564651 个均匀色块上，Standard 的照片中位 ΔE₀₀ 为 2.45，P95 为 4.35。两批数据均参与曝光选择，未做独立留出验证。此结果不衡量跨机身传感器转换，−0.25 EV 在其他相机上的收益需要实拍核对。
+
+为近似 Phocus 的 Adobe RGB TIFF 导出，脚本还将模拟色块均值裁切到 Adobe RGB，再计算等亮度 ΔE₀₀。每组要求每张至少 30 个色块，先取每张中位数再取组中位数。与原 P3 路径相比，全部照片从 2.0704 降至 2.0667，参考 C* ≥ 25 的 104 张从 1.3757 降至 1.3565，C* ≥ 45 的 37 张从 0.9607 升至 1.0230。色块均值无法复现逐像素裁切。
 
 - 双光源区间外使用最近端点。扩展拟合降低部分极端色温的误差，个别中间色温误差会增加。`--illuminants stda-d75` 保留给旧工作流，默认无需切换。
 - 不支持四通道矩阵和随明度变化的源 HSM。荧光灯、窄带 LED、空间降噪和镜头修正超出逐像素双光源模型的覆盖范围。
@@ -151,15 +155,19 @@ Hasselblad HNCS (Phocus) keeps a restrained tonal curve with more open shadows, 
 1. **White balance.** Preserve source illuminants, ColorMatrix and available ForwardMatrix tags in their original order. Check files with individual camera calibration separately because the generated profile omits `ProfileCalibrationSignature` (50932).
 2. **Dual-illuminant fit.** Evaluate 45 samples evenly spaced in reciprocal temperature between 2850 and 6500 K plus 2400, 2600, 2700, 7000, 7500 and 8000 K. At each temperature, evaluate Duv 0 and ±0.006. Fit the source HSM, inverse target HSM, Phocus matrices and YCbCr maps to two `180×61×1` tables using the output illuminants. Tint variation enters the fit only. The host interpolates these tables by temperature.
 3. **Tone.** Fold gain into a 256-point curve and LookTable. Omit `BaselineExposureOffset` (51109). The four SDR looks based on the Standard film curve share a −0.25 EV empirical adjustment. Soft Highlight, Old Standard and Reproduction retain their own gain. The host handles each file’s baseline exposure.
-4. **LookTable.** The `144×49×64` sRGB-V table models shadow desaturation, film response, look adjustments, P3 gamut handling and the inverse of the Adobe hue-preserving tone curve. Nearly achromatic highlights discard unstable hue angles.
+4. **LookTable.** The `144×49×64` sRGB-V table models shadow desaturation, film response, look adjustments and the inverse of the Adobe hue-preserving tone curve. SDR converts linear Hasselblad RGB directly to ProPhoto D50 to avoid premature Display P3 clipping. Soft Highlight retains its P3 shoulder. Nearly achromatic highlights discard unstable hue angles.
 
 ## Verification and limits
 
 Run `python tests/verify_pipeline.py` for R6 Mark II round-trip, WB, gray-ramp, color percentile and tag checks. The table in the Chinese section measures factorization error against the model. Real Lightroom output needs separate testing.
 
+A separate test isolates the serialized Standard LookTable and curve using 50,000 synthetic linear Hasselblad RGB samples. For the 17,800 samples with any linear P3 component outside [−0.01, 1.01], median same-L* ΔE₀₀ against the direct film-to-XYZ reference fell from 1.956 to 0.0185. P95 fell from 5.901 to 0.0845. This test bypasses camera matrices.
+
 For an external check, place both `samples-pass*.npz` files from the second-generation X2D measurements (© [Thomas Hammoudi](https://github.com/ThomasHMD/hncs-lightroom-profile/tree/f3e9f7fea33dd13d0e64c447198a63215a451465/data) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) in one directory. Run `python tests/verify_phocus.py "data-directory"`. The simulator uses first-generation X2D profiles for both source and target, with as-shot WB and per-file baseline exposure.
 
 Across 170 photos and 564,651 uniform patches, the median per-photo ΔE₀₀ is 2.45 and P95 is 4.35. Both batches informed exposure selection. Independent validation and cross-camera measurements remain necessary.
+
+To approximate the Phocus TIFF export, the script also clips simulated patch means to Adobe RGB and replaces predicted L* with reference L*. It takes the median of per-photo median ΔE₀₀ values, requiring at least 30 qualifying patches per photo. Compared with the P3 path, the overall result changed from 2.0704 to 2.0667. Reference C* ≥ 25 improved from 1.3757 to 1.3565 (104 photos), while C* ≥ 45 worsened from 0.9607 to 1.0230 (37 photos). Patch means cannot reproduce per-pixel clipping.
 
 - Outside the calibration range the host uses the closest endpoint. Fitting the extremes can increase errors at some intermediate temperatures. The legacy `--illuminants stda-d75` option remains available.
 - Four-channel matrices and value-dependent source HSMs are unsupported. Discontinuous spectra, denoising and lens corrections lie outside this per-pixel model.

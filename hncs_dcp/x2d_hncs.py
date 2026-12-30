@@ -24,6 +24,7 @@ import numpy as np
 from .constants import (
     D50_XYZ,
     HASS_TO_P3,
+    HASS_TO_PP_NORM,
     P3_LUMA,
     P3_TO_PP_NORM,
     PROPHOTO_TO_XYZ,
@@ -607,7 +608,7 @@ def hncs_tone_and_look_to_prophoto(
     *,
     y_peak_p3: float | None = None,
 ) -> np.ndarray:
-    """Apply HNCS post-ColorMap tone + look -> Display P3 SDR -> Linear ProPhoto D50."""
+    """Return linear ProPhoto D50. Only Soft Highlight needs a P3 shoulder."""
     is_repro = look == "reproduction"
     is_old = look == "old_standard"
     sat_scale = 1.10 if look == "saturated" else 1.0
@@ -626,7 +627,8 @@ def hncs_tone_and_look_to_prophoto(
                 else inv_lstar(encoded)
             )
         sdr_lin = _adjust_lstar_hsl(sdr_lin, 1.0, grad, sat_scale, contrast, gamma)
-        p3_lin = np.clip(sdr_lin @ HASS_TO_P3.T, 0.0, 1.0)
+        # Leave output-gamut clipping to the host after the SDR look.
+        return np.clip(sdr_lin @ HASS_TO_PP_NORM.T, 0.0, 1.0)
     elif tone == "soft-hdr":
         p3_hdr = _hncs_hdr_to_p3(hass, x2d, look)
         y = np.sum(p3_hdr * P3_LUMA, axis=-1, keepdims=True)

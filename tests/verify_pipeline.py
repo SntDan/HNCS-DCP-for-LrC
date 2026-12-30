@@ -23,6 +23,10 @@ from hncs_dcp.cli import _parse_targets
 from hncs_dcp.compiler import compile_hncs_dcp
 from hncs_dcp.constants import (
     D50_XYZ,
+    HASS_TO_P3,
+    HASS_TO_PP_NORM,
+    HASS_TO_XYZ_D50,
+    XYZ_D50,
     PROPHOTO_TO_XYZ_SDK,
     SRGB_TO_XYZ_D65,
     XYZ_D65,
@@ -44,13 +48,17 @@ from hncs_dcp.dng_sim import (
     DngColorSpec,
     SplineAdobe,
     apply_hsv_table,
+    apply_tone_curve_hue_preserving,
     build_inverse_hsm_2d,
     invert_hsm_2d,
     render_dcp_to_srgb,
 )
 from hncs_dcp.x2d_hncs import (
     EXPECTED_X2D_BIN_SHA256,
+    apply_shadow_desat_only,
     ensure_x2d_asset,
+    eval_1d_np,
+    inv_lstar,
     load_x2d_hncs,
     render_ground_truth_hncs,
 )
@@ -168,6 +176,34 @@ def sample_camera_colors(
     return cam_samples, cam_neutrals
 
 
+def lab_d50(xyz: np.ndarray) -> np.ndarray:
+    t = xyz / XYZ_D50
+    d = 6 / 29
+    x, y, z = np.where(t > d**3, np.cbrt(t), t / (3*d*d) + 4/29).T
+    return np.column_stack((116*y - 16, 500*(x-y), 200*(y-z)))
+
+
+def check_standard_gamut(profile, x2d, gain: float) -> None:
+    """Isolate the serialized SDR LookTable and curve from the camera transform."""
+    hass = np.random.default_rng(2026).random((50000, 3))
+    pp = apply_hsv_table(hass @ HASS_TO_PP_NORM.T, profile.look, encoding=profile.look_encoding)
+    pp = apply_tone_curve_hue_preserving(pp, SplineAdobe(profile.tone_curve).table_4097())
+
+    # Independent of the compiler's output conversion and any display gamut.
+    film = inv_lstar(eval_1d_np(x2d.film_std, apply_shadow_desat_only(hass * gain)))
+    ref = lab_d50(film @ HASS_TO_XYZ_D50.T)
+    pred = lab_d50(pp @ PROPHOTO_TO_XYZ_SDK.T)
+    pred[:, 0] = ref[:, 0]
+    errors = ciede2000(ref, pred)
+    p3 = film @ HASS_TO_P3.T
+    outside = ((p3 < -0.01) | (p3 > 1.01)).any(axis=1)
+    for label, mask in (("outside P3 by >1%", outside), ("remaining", ~outside)):
+        assert mask.sum() > 10000
+        med, p95 = np.percentile(errors[mask], [50, 95])
+        print(f"   {label} ({mask.sum()}): same-L* dE00 {med:.4f}, P95 {p95:.4f}")
+        assert med < 0.04 and p95 < 0.15
+
+
 def run_verification() -> int:
     print("1. Locating Canon EOS R6 Mark II & Hasselblad X2D Adobe Standard DCPs...")
     asset_path = ensure_x2d_asset()
@@ -233,6 +269,8 @@ def run_verification() -> int:
             assert forbidden not in raw_bytes, f"Forbidden string {forbidden!r} found in DCP!"
 
         compiled = parse_dcp(out_dcp)
+        if tone == 'phocus-sdr':
+            check_standard_gamut(compiled, x2d_data, s_hass)
         assert compiled.default_black_render == 1, f"Expected default DBR=1, got {compiled.default_black_render}"
         assert np.allclose(compiled.hsm1[:, :, 0, :], [0.0, 1.0, 1.0], atol=1e-6), "HSM1 gray axis failed!"
         assert np.allclose(compiled.hsm2[:, :, 0, :], [0.0, 1.0, 1.0], atol=1e-6), "HSM2 gray axis failed!"

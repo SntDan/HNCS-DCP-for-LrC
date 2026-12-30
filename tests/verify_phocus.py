@@ -5,7 +5,7 @@
 
 """Optional comparison to paired camera RGB and Phocus SDR patch means.
 
-Data 漏 Thomas Hammoudi, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+Data © Thomas Hammoudi, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
 https://github.com/ThomasHMD/hncs-lightroom-profile/tree/main/data
 Pass the directory containing samples-pass1.npz and samples-pass2.npz.
 """
@@ -19,9 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
-from verify_pipeline import ciede2000
+from verify_pipeline import ciede2000, lab_d50
 from hncs_dcp.compiler import save_compiled_dcp
-from hncs_dcp.constants import PROPHOTO_TO_XYZ_SDK, XYZ_D50
+from hncs_dcp.constants import CAT_D65_TO_D50, PROPHOTO_TO_XYZ_SDK
 from hncs_dcp.dcp_io import ParsedDcp, find_x2d_adobe_dcp, parse_dcp
 from hncs_dcp.dng_sim import render_dcp_to_srgb
 from hncs_dcp.x2d_hncs import load_x2d_hncs
@@ -33,16 +33,18 @@ SHA256 = (
 )
 
 
-def lab_d50(xyz: np.ndarray) -> np.ndarray:
-    t = xyz / XYZ_D50
-    d = 6 / 29
-    x, y, z = np.where(t > d**3, np.cbrt(t), t / (3*d*d) + 4/29).T
-    return np.column_stack((116*y - 16, 500*(x-y), 200*(y-z)))
-
-
 def measure(profile: ParsedDcp, folder: Path) -> np.ndarray:
     """Per-photo median errors. Use file exposure once, without a WB correction."""
+    # Approximate the reference TIFF gamut at patch level. Keep the original
+    # unrestricted comparison too. This cannot reconstruct per-pixel clipping.
+    adobe_to_xyz = CAT_D65_TO_D50 @ np.array([
+        [0.5767309, 0.1855540, 0.1881852],
+        [0.2973769, 0.6273491, 0.0752741],
+        [0.0270343, 0.0706872, 0.9911085],
+    ])
+    pp_to_adobe = np.linalg.solve(adobe_to_xyz, PROPHOTO_TO_XYZ_SDK)
     rows = []
+    groups = {0: [], 25: [], 45: []}
     for batch, digest in enumerate(SHA256, 1):
         path = folder / f"samples-pass{batch}.npz"
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
@@ -66,6 +68,18 @@ def measure(profile: ParsedDcp, folder: Path) -> np.ndarray:
             dl = np.median(pred[:, 0] - ref[:, 0])
             pred[:, 0] = ref[:, 0]
             rows.append((batch, count, de, dl, np.median(ciede2000(ref, pred))))
+            adobe = np.clip(pp @ pp_to_adobe.T, 0.0, 1.0)
+            exported = lab_d50(adobe @ adobe_to_xyz.T)
+            exported[:, 0] = ref[:, 0]
+            errors = ciede2000(ref, exported)
+            chroma = np.linalg.norm(ref[:, 1:], axis=1)
+            for threshold, values in groups.items():
+                selected = errors[chroma >= threshold]
+                if len(selected) >= 30:
+                    values.append(np.median(selected))
+    for threshold, values in groups.items():
+        print(f"Adobe RGB proxy, reference C* >= {threshold} ({len(values)} photos): "
+              f"same-L* dE00 {np.median(values):.4f}")
     return np.asarray(rows)
 
 
