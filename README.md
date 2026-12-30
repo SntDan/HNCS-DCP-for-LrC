@@ -12,7 +12,7 @@
 
 作者最喜欢的配置是 **HNCS - Saturated (Auto Black)**。每张照片左半边是 Adobe Color（Adobe 颜色），右半边是这款配置。
 
-[滑动对比](docs/comparison/compare.html) · 下载仓库后，在浏览器中打开 `docs/comparison/compare.html`，拖动分界线即可对比同一位置的颜色。
+**[在线滑动对比四组样片](https://sntdan.github.io/HNCS-DCP-for-LrC/)** · 拖动分界线，查看同一位置的颜色和明暗变化。
 
 ![石墙与蓝天](docs/comparison/wall.jpg)
 
@@ -125,7 +125,7 @@ The default command builds **one HNCS - Standard profile per camera** for warm l
 
 The author's favorite profile is **HNCS - Saturated (Auto Black)**. Each photo shows Adobe Color on the left and HNCS - Saturated (Auto Black) on the right.
 
-[Interactive comparison](docs/comparison/compare.html) · After downloading the repository, open `docs/comparison/compare.html` in a browser. Drag the divider to compare the same part of each photo.
+**[Compare all four photos online](https://sntdan.github.io/HNCS-DCP-for-LrC/)** · Drag the divider to compare color and tone in the same part of each photo.
 
 ![Stone wall and blue sky](docs/comparison/wall.jpg)
 
