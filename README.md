@@ -8,6 +8,22 @@
 
 [English version below](#hncs-dcp-for-lrc-1)
 
+## Adobe Color 对比 HNCS - Saturated (Auto Black)
+
+作者最喜欢的配置是 **HNCS - Saturated (Auto Black)**。每张照片左半边是 Adobe Color（Adobe 颜色），右半边是这款配置。
+
+[滑动对比](docs/comparison/compare.html) · 下载仓库后，在浏览器中打开 `docs/comparison/compare.html`，拖动分界线即可对比同一位置的颜色。
+
+![石墙与蓝天](docs/comparison/wall.jpg)
+
+![海岸与瞭望塔](docs/comparison/seashore.jpg)
+
+![海滨小镇](docs/comparison/city.jpg)
+
+![暮色中的渡轮](docs/comparison/ship.jpg)
+
+样片由项目作者拍摄，照片版权归作者所有，保留所有权利。项目代码许可不适用于这些照片。
+
 ## 使用方法
 
 需要 Python >= 3.10、`numpy`，以及本机已安装的 Adobe Lightroom Classic、Camera Raw 或免费的 [Adobe DNG Converter](https://helpx.adobe.com/camera-raw/using/adobe-dng-converter.html)。
@@ -43,7 +59,7 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 
 | 名称 | 参数组合 | 说明 |
 | --- | --- | --- |
-| `HNCS - Standard` | `standard` + `phocus-sdr` | 参考 Phocus Standard SDR，包含下述曝光校准。 |
+| `HNCS - Standard` | `standard` + `phocus-sdr` | 参考 Phocus Standard SDR，使用初版曝光基准。 |
 | `HNCS - Soft Highlight` | `standard` + `soft-hdr` | HDR 曲线配合前置 `HighlightStrength=50` 与 `Y=0.35` 有理软肩，高光过渡更缓和。 |
 | `HNCS - Saturated` | `saturated` + `phocus-sdr` | 在 `Standard` 基础上沿 CIE L\* 保色相提升 `1.10×` 饱和度。 |
 | `HNCS - Extra Contrast` | `extra_contrast` + `phocus-sdr` | 应用 Phocus `gamma=1.20` 与 S6 分段反差曲线。 |
@@ -97,11 +113,29 @@ python build_hncs_dcp.py --src-dcp "/path/to/Camera Adobe Standard.dcp" --adobe-
 
 # HNCS-DCP-for-LrC
 
-Builds native Lightroom Classic / Camera Raw profiles from an X2D 100C / Phocus 4.1.1 HNCS model. The compiler uses compatible three-channel Adobe Standard profiles, multi-temperature matrices, YCbCr maps, shadow desaturation and film curves.
+This tool compiles the Hasselblad Natural Colour Solution (HNCS) reference model for the X2D 100C and Phocus 4.1.1 into native Lightroom Classic / Camera Raw `.dcp` profiles. The compiler uses compatible three-channel Adobe Standard profiles, multi-temperature matrices, YCbCr maps, shadow desaturation and film curves. You do not need to photograph a color chart.
 
-The default command builds **one HNCS - Standard profile per camera** for warm light, daylight, shade and manual white balance. The original calibration illuminants and camera matrices stay in place. No fixed temperature or tint shift is applied.
+The default command builds **one HNCS - Standard profile per camera** for warm light, daylight, shade and manual white balance. The original calibration illuminants and camera matrices stay in place. Lightroom interpolates between two color tables using the current white balance. No fixed temperature or tint shift is applied.
 
 > Unofficial tool, not affiliated with or endorsed by Hasselblad, Canon, or Adobe. This repository does not include vendor `.bin` assets, third-party `.dcp` profiles, or RAW sample files.
+
+[中文版本](#hncs-dcp-for-lrc)
+
+## Adobe Color vs. HNCS - Saturated (Auto Black)
+
+The author's favorite profile is **HNCS - Saturated (Auto Black)**. Each photo shows Adobe Color on the left and HNCS - Saturated (Auto Black) on the right.
+
+[Interactive comparison](docs/comparison/compare.html) · After downloading the repository, open `docs/comparison/compare.html` in a browser. Drag the divider to compare the same part of each photo.
+
+![Stone wall and blue sky](docs/comparison/wall.jpg)
+
+![Coastline and watchtower](docs/comparison/seashore.jpg)
+
+![Seaside town](docs/comparison/city.jpg)
+
+![Ferry at dusk](docs/comparison/ship.jpg)
+
+The project author took these photographs and retains all rights to them. The code license does not cover the photographs.
 
 ## Usage
 
@@ -113,7 +147,7 @@ cd HNCS-DCP-for-LrC
 pip install numpy
 ```
 
-On first run, `hasselblad_x2d.bin` is fetched from `benbaobaoshigemi/AnyCam` (commit `977548db`) into the git-ignored `assets/` directory and verified by SHA-256 (`037e5a72...`). For offline use, pass `--x2d-bin`.
+On first run, `hasselblad_x2d.bin` is fetched from `benbaobaoshigemi/AnyCam` (commit `977548db`) into the git-ignored `assets/` directory and verified by SHA-256 (`037e5a72...`). For offline use, pass the local file path with `--x2d-bin`.
 
 ```bash
 # List locally available camera models
@@ -138,7 +172,7 @@ Restart Lightroom Classic after installing and select profiles under **Develop �
 
 | Name | Options | Description |
 | --- | --- | --- |
-| `HNCS - Standard` | `standard` + `phocus-sdr` | Phocus Standard SDR approximation with the exposure calibration below. |
+| `HNCS - Standard` | `standard` + `phocus-sdr` | Approximates Phocus Standard SDR using the original exposure baseline. |
 | `HNCS - Soft Highlight` | `standard` + `soft-hdr` | HDR curve with pre-applied `HighlightStrength=50` and a `Y=0.35` rational soft shoulder for smoother highlights. |
 | `HNCS - Saturated` | `saturated` + `phocus-sdr` | `Standard` with `1.10×` hue-preserving saturation boost in CIE L\*. |
 | `HNCS - Extra Contrast` | `extra_contrast` + `phocus-sdr` | Phocus `gamma=1.20` with S6 segmented contrast curve. |
@@ -153,15 +187,25 @@ Hasselblad HNCS (Phocus) keeps a restrained tonal curve with more open shadows, 
 ## How It Works
 
 1. **White balance.** Preserve source illuminants, ColorMatrix and available ForwardMatrix tags in their original order. Check files with individual camera calibration separately because the generated profile omits `ProfileCalibrationSignature` (50932).
-2. **Dual-illuminant fit.** Evaluate 45 samples evenly spaced in reciprocal temperature between 2850 and 6500 K plus 2400, 2600, 2700, 7000, 7500 and 8000 K. At each temperature, evaluate Duv 0 and ±0.006. Fit the source HSM, inverse target HSM, Phocus matrices and YCbCr maps to two `180×61×1` tables using the output illuminants. Tint variation enters the fit only. The host interpolates these tables by temperature.
+2. **Dual-illuminant fit.** Evaluate 45 samples evenly spaced in reciprocal temperature between 2850 and 6500 K plus 2400, 2600, 2700, 7000, 7500 and 8000 K. At each temperature, evaluate Duv 0 and ±0.006. Fit the source HSM, inverse target HSM, Phocus matrices and YCbCr maps to two `180×61×1` tables using the interpolation weights of the output illuminants. Sampling multiple Duv values reduces dependence on a single white point locus. At render time, the host interpolates by temperature without a separate tint table.
 3. **Tone.** Fold gain into a 256-point curve and LookTable. Omit `BaselineExposureOffset` (51109). The four SDR looks based on the Standard film curve use the original exposure baseline. Soft Highlight, Old Standard and Reproduction retain their own gain. The host handles each file’s baseline exposure.
 4. **LookTable.** The `144×49×64` sRGB-V table models shadow desaturation, film response, look adjustments and the inverse of the Adobe hue-preserving tone curve. SDR converts linear Hasselblad RGB directly to ProPhoto D50 to avoid premature Display P3 clipping. Soft Highlight retains its P3 shoulder. Nearly achromatic highlights discard unstable hue angles.
 
 ## Verification and limits
 
-Run `python tests/verify_pipeline.py` for R6 Mark II round-trip, WB, gray-ramp, color percentile and tag checks. The table in the Chinese section measures factorization error against the model. Real Lightroom output needs separate testing.
+Run `python tests/verify_pipeline.py` for R6 Mark II round-trip, WB, gray-ramp, color percentile and tag checks. For each white point, the test generates 2,500 candidate colors, excludes those outside the camera range and separately checks 64 gray levels. The table shows simulated ΔE₀₀ between the Standard profile and the unfactorized model. Actual Lightroom Classic exports require separate testing.
 
-A separate test isolates the serialized Standard LookTable and curve using 50,000 synthetic linear Hasselblad RGB samples. For the 20,978 samples with any linear P3 component outside [−0.01, 1.01], median same-L* ΔE₀₀ against the direct film-to-XYZ reference was 0.0189. P95 was 0.0932. This test bypasses camera matrices.
+| White point | Median | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| 2400 K | 0.886 | 3.563 | 5.963 |
+| 2850 K | 0.185 | 0.909 | 1.634 |
+| 4200 K | 0.193 | 0.951 | 1.577 |
+| 5000 K | 0.225 | 0.983 | 1.766 |
+| 5550 K | 0.108 | 0.499 | 1.091 |
+| D65 | 0.229 | 1.012 | 2.398 |
+| 8000 K | 1.034 | 3.768 | 5.593 |
+
+A separate test isolates the serialized Standard LookTable and curve using 50,000 synthetic linear Hasselblad RGB samples. For the 20,978 samples with any linear P3 component outside [−0.01, 1.01], median same-L* ΔE₀₀ against the direct film-to-XYZ reference was 0.0189. P95 was 0.0932. The test replaces predicted L* with reference L* before calculating ΔE₀₀ and bypasses the camera matrices.
 
 For an external check, place both `samples-pass*.npz` files from the second-generation X2D measurements (© [Thomas Hammoudi](https://github.com/ThomasHMD/hncs-lightroom-profile/tree/f3e9f7fea33dd13d0e64c447198a63215a451465/data) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) in one directory. Run `python tests/verify_phocus.py "data-directory"`. The simulator uses first-generation X2D profiles for both source and target, with as-shot WB and per-file baseline exposure.
 
@@ -169,8 +213,8 @@ With the original exposure baseline, the median per-photo ΔE₀₀ across 170 p
 
 To approximate the Phocus TIFF export, the script also clips simulated patch means to Adobe RGB and replaces predicted L* with reference L*. It takes the median of per-photo median ΔE₀₀ values, requiring at least 30 qualifying patches per photo. The results are 2.0995 overall, 1.3962 for reference C* ≥ 25 and 1.3466 for C* ≥ 45. Patch means cannot reproduce per-pixel clipping.
 
-- Outside the calibration range the host uses the closest endpoint. Fitting the extremes can increase errors at some intermediate temperatures. The legacy `--illuminants stda-d75` option remains available.
-- Four-channel matrices and value-dependent source HSMs are unsupported. Discontinuous spectra, denoising and lens corrections lie outside this per-pixel model.
+- Outside the calibration range the host uses the closest endpoint. Extending the fit reduces errors at some extreme temperatures but can increase them at intermediate temperatures. The legacy `--illuminants stda-d75` option remains available.
+- Four-channel matrices and value-dependent source HSMs are unsupported. Fluorescent lighting, narrowband LEDs, spatial denoising and lens corrections lie outside this per-pixel dual-illuminant model.
 
 ## Attribution & License
 
