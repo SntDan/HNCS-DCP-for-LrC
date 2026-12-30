@@ -255,7 +255,7 @@ def run_verification() -> int:
             src_path, x2d_path, x2d_data, look="standard", tone=tone, stage2_cache=cache
         )
         if tone == "phocus-sdr":
-            assert np.isclose(s_hass, 1.09993231626 * 2**src_dcp.baseline_exposure_offset)
+            assert np.isclose(s_hass, 1.30804733652 * 2**src_dcp.baseline_exposure_offset)
         write_dcp(out_dcp, tags_spec)
 
         # Binary clean-room audit

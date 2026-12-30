@@ -208,7 +208,7 @@ def _build_stage3_and_stage4(
     look_dims: tuple[int, int, int] = (144, 49, 64),
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Build Stage 3 ProfileToneCurve (256, 2) and Stage 4 ProfileLookTable (V, H, S, 3)."""
-    s_hass = scene_gain(x2d, look, tone, src_baseline_ev)
+    s_hass = scene_gain(x2d, look, src_baseline_ev)
 
     y_peak_p3 = (
         compute_soft_hdr_p3_peak(x2d, look, s_hass) if tone == "soft-hdr" else None

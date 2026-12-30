@@ -518,12 +518,7 @@ def solve_phocus_cct_from_white(
     return gain_x2d, float(cct_phocus)
 
 
-# Empirical Standard SDR alignment to paired Phocus patch measurements.
-# Do not add the RAW file's BaselineExposure here: the host applies it.
-STANDARD_SDR_EV = -0.25
-
-
-def scene_gain(x2d: X2dHncsData, look: str, tone: str, src_baseline_ev: float) -> float:
+def scene_gain(x2d: X2dHncsData, look: str, src_baseline_ev: float) -> float:
     """Scale the virtual X2D signal before dark desaturation and the film curve."""
     if look == "old_standard":
         k = x2d.k_old
@@ -531,8 +526,6 @@ def scene_gain(x2d: X2dHncsData, look: str, tone: str, src_baseline_ev: float) -
         k = x2d.k_rep
     else:
         k = x2d.k_std
-        if tone == "phocus-sdr":
-            src_baseline_ev += STANDARD_SDR_EV
     return 2.0**src_baseline_ev * GREY_SCENE * k / ACR3_GREY_IN
 
 
@@ -741,7 +734,7 @@ def render_ground_truth_hncs(
     # 4. Virtual X2D 100C RAW -> Phocus 4.1.1 2D ColorMap (shadow desaturation on all looks)
     if src_baseline_ev is None:
         src_baseline_ev = src_dcp.baseline_exposure_offset
-    s_hass = scene_gain(x2d, look, tone, src_baseline_ev)
+    s_hass = scene_gain(x2d, look, src_baseline_ev)
     ttab = float(int(np.clip(cct_phocus, 2000.0, x2d.tbl_max)))
     tmat = float(np.clip(cct_phocus, 2000.0, x2d.mat_max))
     mat_phocus = interp_anchors(x2d.matrices, tmat)
